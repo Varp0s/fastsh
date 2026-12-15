@@ -1214,6 +1214,7 @@ fn search_slice_matches(
     Ok((count, out, binary_offset))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_searcher(
     bin_det: BinaryDetection,
     invert_match: bool,
