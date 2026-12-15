@@ -2,7 +2,7 @@
 pub enum JsonServerShape {
     /// `{ "command": "<exe>", "args": [...] }`
     Standard,
-    /// Standard stdio entry with AtomCode's user-controlled "disabled" flag.
+    /// Standard stdio entry with a user-controlled "disabled" flag (AtomCode, Crush).
     AtomCode,
     /// `{ "command": "<exe>", "args": [...] }` where hosts honor `"enabled": false` (e.g., OpenClaw).
     /// Install clears `"enabled": false`; detection treats it as not configured.
@@ -199,6 +199,7 @@ pub struct AgentSpec {
 
 const MCP_SERVERS_PATH: &[&str] = &["mcpServers"];
 const MCP_NESTED_SERVERS_PATH: &[&str] = &["mcp", "servers"];
+const MCP_CRUSH_PATH: &[&str] = &["mcp"];
 
 /// Devin's user-level MCP file: `%APPDATA%\devin\mcp_config.json` on Windows,
 /// `~/.config/devin/mcp_config.json` elsewhere.
@@ -208,7 +209,7 @@ const DEVIN_BASE: HomeBase = if cfg!(windows) {
     HomeBase::XdgConfig
 };
 
-/// Canonical registry of all 23 supported coding agents.
+/// Canonical registry of all 26 supported coding agents.
 /// Ordering matters: `claude-code` MUST precede `claude-desktop`, `devin` MUST precede `windsurf`,
 /// and `oh-my-pi` MUST precede `pi`.
 pub const AGENTS: &[AgentSpec] = &[
@@ -898,7 +899,9 @@ pub const AGENTS: &[AgentSpec] = &[
         default_preset: None,
         client_matchers: &[
             ClientMatcher::Contains("codebuddy"),
-            ClientMatcher::Contains("workbuddy"),
+            ClientMatcher::Contains("workbuddy code"),
+            ClientMatcher::Contains("workbuddy-code"),
+            ClientMatcher::Contains("workbuddy_code"),
         ],
         runtime_env_rules: &[
             RuntimeEnvRule::RuntimePrefix("CODEBUDDY_"),
@@ -1042,6 +1045,96 @@ pub const AGENTS: &[AgentSpec] = &[
             base: HomeBase::AtomCodeHome,
             rel_path: &["hooks.json"],
         }),
+    },
+    // 24. Crush (Charm). Legacy `crush.json` is still merged with `crushrc`. Global path per
+    // charmbracelet/crush `internal/config/load.go` `GlobalConfig()`: `$XDG_CONFIG_HOME` or
+    // `%USERPROFILE%\.config`, then `crush\crush.json`.
+    AgentSpec {
+        id: "crush",
+        display_name: "Crush",
+        default_preset: None,
+        client_matchers: &[ClientMatcher::Exact("crush"), ClientMatcher::Prefix("crush-")],
+        runtime_env_rules: &[],
+        config: AgentConfigSpec {
+            label: "Crush",
+            base: HomeBase::XdgConfig,
+            rel_dir: &["crush"],
+            detect_rel_dir: None,
+            file_name: "crush.json",
+            preferred_alt_file_name: None,
+            legacy_file_name: None,
+            detect_mode: DetectMode::FileOrDir,
+            kind: ConfigKindSpec::JsonServers {
+                path: MCP_CRUSH_PATH,
+                shape: JsonServerShape::AtomCode,
+                ensure_schema_version: None,
+            },
+        },
+        rules: &[AgentRuleSpec {
+            base: HomeBase::XdgConfig,
+            rel_path: &["crush", "CRUSH.md"],
+            format: RuleFormat::MarkedBlock {
+                naming: RuleNaming::Plain,
+            },
+            requires_dir: None,
+        }],
+        hook: None,
+    },
+    // 25. Trae CN. Path reported in QwinkleTee/fastsh#131; the international `Trae` build is
+    // intentionally not registered until its path is confirmed by an official source.
+    AgentSpec {
+        id: "trae-cn",
+        display_name: "Trae CN",
+        default_preset: None,
+        client_matchers: &[
+            ClientMatcher::Contains("trae cn"),
+            ClientMatcher::Contains("trae-cn"),
+        ],
+        runtime_env_rules: &[],
+        config: AgentConfigSpec {
+            label: "Trae CN",
+            base: HomeBase::AppData,
+            rel_dir: &["Trae CN", "User"],
+            detect_rel_dir: None,
+            file_name: "mcp.json",
+            preferred_alt_file_name: None,
+            legacy_file_name: None,
+            detect_mode: DetectMode::FileOrDir,
+            kind: ConfigKindSpec::JsonServers {
+                path: MCP_SERVERS_PATH,
+                shape: JsonServerShape::Standard,
+                ensure_schema_version: None,
+            },
+        },
+        rules: &[],
+        hook: None,
+    },
+    // 26. WorkBuddy (standalone, https://www.workbuddy.cn/): user-level `~/.workbuddy/mcp.json`
+    // per https://www.codebuddy.cn/docs/workbuddy/From-Beginner-to-Expert-Guide/Function-Description/MCP-Guide.
+    // "WorkBuddy Code" stays on the `codebuddy` agent (which precedes this entry in matching).
+    AgentSpec {
+        id: "workbuddy",
+        display_name: "WorkBuddy",
+        default_preset: None,
+        client_matchers: &[ClientMatcher::Contains("workbuddy")],
+        runtime_env_rules: &[],
+        config: AgentConfigSpec {
+            label: "WorkBuddy",
+            base: HomeBase::UserProfile,
+            rel_dir: &[".workbuddy"],
+            detect_rel_dir: None,
+            file_name: "mcp.json",
+            preferred_alt_file_name: None,
+            legacy_file_name: None,
+            detect_mode: DetectMode::FileOrDir,
+            kind: ConfigKindSpec::JsonServers {
+                path: MCP_SERVERS_PATH,
+                shape: JsonServerShape::Standard,
+                ensure_schema_version: None,
+            },
+        },
+        rules: &[],
+        hook: None,
     },
 ];
 
@@ -1409,8 +1502,8 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn registry_has_23_unique_agents_in_canonical_order() {
-        assert_eq!(AGENTS.len(), 23);
+    fn registry_has_26_unique_agents_in_canonical_order() {
+        assert_eq!(AGENTS.len(), 26);
         let ids: Vec<&str> = AGENTS.iter().map(|a| a.id).collect();
         assert_eq!(
             ids,
@@ -1438,14 +1531,17 @@ mod tests {
                 "qoder-cli",
                 "strata",
                 "atomcode",
+                "crush",
+                "trae-cn",
+                "workbuddy",
             ]
         );
 
         let unique_ids: HashSet<&str> = ids.iter().copied().collect();
-        assert_eq!(unique_ids.len(), 23);
+        assert_eq!(unique_ids.len(), 26);
 
         let unique_names: HashSet<&str> = AGENTS.iter().map(|a| a.display_name).collect();
-        assert_eq!(unique_names.len(), 23);
+        assert_eq!(unique_names.len(), 26);
     }
 
     #[test]
@@ -1623,7 +1719,11 @@ mod tests {
         assert_eq!(normalize_client("github-copilot-chat"), "github-copilot-chat");
         // Other MiniMax products are not MiniMax Code.
         assert_eq!(normalize_client("MiniMax Agent"), "minimax-agent");
-        assert_eq!(normalize_client("WorkBuddy"), "codebuddy");
+        assert_eq!(normalize_client("WorkBuddy"), "workbuddy");
+        assert_eq!(normalize_client("WorkBuddy Code"), "codebuddy");
+        assert_eq!(normalize_client("workbuddy-code"), "codebuddy");
+        assert_eq!(normalize_client("crush"), "crush");
+        assert_eq!(normalize_client("Trae CN"), "trae-cn");
         assert_eq!(normalize_client("CodeBuddy"), "codebuddy");
         assert_eq!(normalize_client("qodercli"), "qoder-cli");
         assert_eq!(normalize_client("Qoder CLI"), "qoder-cli");
@@ -1655,6 +1755,9 @@ mod tests {
         assert_eq!(display_name("qoder-cli"), "Qoder CLI");
         assert_eq!(display_name("strata"), "Strata");
         assert_eq!(display_name("atomcode"), "AtomCode");
+        assert_eq!(display_name("crush"), "Crush");
+        assert_eq!(display_name("trae-cn"), "Trae CN");
+        assert_eq!(display_name("workbuddy"), "WorkBuddy");
         assert_eq!(display_name("missing"), "Other");
 
         assert_eq!(default_preset("antigravity"), Some("gemini"));
