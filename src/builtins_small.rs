@@ -203,7 +203,7 @@ fn b64_decode(text: &[u8], ignore_garbage: bool) -> Result<Vec<u8>, String> {
             _ => return Err("base64: invalid input".to_string()),
         }
     }
-    if pad > 2 || (vals.len() + pad) % 4 != 0 || (pad > 0 && vals.len() % 4 + pad != 4) {
+    if pad > 2 || !(vals.len() + pad).is_multiple_of(4) || (pad > 0 && vals.len() % 4 + pad != 4) {
         return Err("base64: invalid input".to_string());
     }
     let mut out = Vec::with_capacity(vals.len() / 4 * 3 + 3);
