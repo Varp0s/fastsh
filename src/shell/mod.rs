@@ -1,4 +1,7 @@
 mod batch;
+mod control;
+#[cfg(test)]
+mod control_tests;
 mod exec;
 pub(crate) mod fence;
 mod fs_ops;
@@ -6,6 +9,7 @@ mod fs_ops;
 mod habits_tests;
 mod preprocess;
 mod rewrite;
+mod rewrite_ctl;
 pub(crate) mod search;
 mod text_ops;
 
@@ -5248,9 +5252,9 @@ mod tests {
         assert_eq!(r_zero.exit_code, 2);
 
         for bad in [
-            "for d in a b; do echo $d; done",
-            "while true; do echo x; done",
-            "if true; then echo x; fi",
+            "function f { echo hi; }",
+            "for ((i=0;i<3;i++)); do echo $i; done",
+            "select d in a b; do echo $d; done",
         ] {
             let err = run_command(bad, None, Some(5_000)).await.unwrap_err().to_string();
             assert!(err.contains("shell parse error:") && err.contains("run_batch"), "{err}");

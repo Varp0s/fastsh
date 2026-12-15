@@ -46,7 +46,7 @@ Paste into rules/instructions for Cursor, Windsurf, Codex CLI, Claude Desktop, o
 - Keep payloads under context budgets: pass `compact: true` for builds/tests/logs/diffs, set explicit `max_output_bytes` (e.g. `4000`–`8000`) on large reads, and narrow reads with `outline --match`, `slice file:a-b`, or `rg --counts`.
 - Read web pages in 2 steps: `fetch <url>` for the `L...` map (1-hour cache), then `--query`, `--section`, `--find`, or `--lines A-B` (< 10 ms; `--fresh` bypasses cache).
 - Run servers/watchers via `session(action="start", cmd="...", wait_for="READY"|"port:3000")`, then `read`, `write`, `kill`.
-- Subset POSIX parser (no `if`/`for`/`while`/`case` loops, shell functions, or PowerShell cmdlets like `Get-ChildItem`; built-in `ls` omits `total` header lines): use `run_batch` (`cmds`) instead of loops. If `fastsh` returns `shell parse error` or `unsupported flag`, fall back immediately to the native shell or bypass a specific built-in with `FASTSH_NO_BUILTIN=<tool>`.
+- Subset POSIX parser: `for NAME in WORDS`, `while`, `until`, `if`/`elif`/`else`, `case` (glob patterns), simple `[[ ]]` tests, `break`/`continue` and `read` work (sequential; use `run_batch` (`cmds`) for independent parallel fan-out); not supported: `select`, shell functions, C-style `for ((...))`, `for NAME; do`, `[[ =~ ]]`, `&` after a construct, or PowerShell cmdlets like `Get-ChildItem`; built-in `ls` omits `total` header lines. If `fastsh` returns `shell parse error` or `unsupported flag`, fall back immediately to the native shell or bypass a specific built-in with `FASTSH_NO_BUILTIN=<tool>`.
 ```
 
 ---

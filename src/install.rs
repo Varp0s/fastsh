@@ -683,7 +683,7 @@ fn render_antigravity_always_on_rule(always_on_frontmatter: bool, include_allow_
         ""
     };
     out.push_str(&format!(
-        "- Subset POSIX parser (no loops or PowerShell cmdlets like `Get-ChildItem`; built-in `ls` omits `total` header lines): on `shell parse error` or `unsupported flag`, fall back to `run_command`{allow_shell_note} or `FASTSH_NO_BUILTIN=<tool>`.\n"
+        "- Subset POSIX parser (`for`/`while`/`until`/`if`/`case`/simple `[[ ]]`, `break`/`continue` and `read` work; no `select`, shell functions, C-style `for ((...))` or PowerShell cmdlets like `Get-ChildItem`; built-in `ls` omits `total` header lines): on `shell parse error` or `unsupported flag`, fall back to `run_command`{allow_shell_note} or `FASTSH_NO_BUILTIN=<tool>`.\n"
     ));
     if include_allow_shell {
         out.push_str(
@@ -758,11 +758,11 @@ fn render_skill_content(naming: RuleNaming, include_allow_shell: bool) -> String
     }
     let native = if antigravity { "`run_command`" } else { "the native shell" };
     out.push_str(&format!(
-        "- Subset POSIX parser (no `if`/`for`/`while`/`case` loops, shell functions, or PowerShell cmdlets like `Get-ChildItem`): use `{batch_tool}` (`cmds`) instead of loops. On `shell parse error` or `unsupported flag`, fall back to {native} or bypass a shadowed built-in with `FASTSH_NO_BUILTIN=<tool>`.\n"
+        "- Subset POSIX parser: `for NAME in WORDS`, `while`, `until`, `if`/`elif`/`else`, `case` (glob patterns), simple `[[ ]]` tests, `break`/`continue` and `read` work (sequential; use `{batch_tool}` (`cmds`) for independent parallel fan-out); not supported: `select`, shell functions, C-style `for ((...))`, `for NAME; do`, `[[ =~ ]]`, `&` after a construct, or PowerShell cmdlets like `Get-ChildItem`. On `shell parse error` or `unsupported flag`, fall back to {native} or bypass a shadowed built-in with `FASTSH_NO_BUILTIN=<tool>`.\n"
     ));
     if include_allow_shell {
         out.push_str(
-            "- Include `# allow-shell` when shell loops/PowerShell cmdlets, interactive TTYs, host-only shell environment variables, long-running (>30s) tasks, or immediate fallback after `shell parse error` are needed while enforcement hooks are active.\n",
+            "- Include `# allow-shell` when unsupported shell syntax (functions, `select`)/PowerShell cmdlets, interactive TTYs, host-only shell environment variables, long-running (>30s) tasks, or immediate fallback after `shell parse error` are needed while enforcement hooks are active.\n",
         );
     }
     out
@@ -824,11 +824,11 @@ fn render_rule_content(
         "- Background servers/REPLs: {session_name}, then `read`, `write`, `kill`.\n"
     ));
     out.push_str(&format!(
-        "- Subset POSIX parser (no `if`/`for`/`while`/`case` loops, shell functions, or PowerShell cmdlets like `Get-ChildItem`; built-in `ls` omits `total` header lines): use {batch_name} (`cmds`) instead of loops. If `fastsh` reports `shell parse error` or `unsupported flag`, fall back immediately to the native shell or bypass a shadowed built-in with `FASTSH_NO_BUILTIN=<tool>`.\n"
+        "- Subset POSIX parser: `for NAME in WORDS`, `while`, `until`, `if`/`elif`/`else`, `case` (glob patterns), simple `[[ ]]` tests, `break`/`continue` and `read` work (sequential; use {batch_name} (`cmds`) for independent parallel fan-out); not supported: `select`, shell functions, C-style `for ((...))`, `for NAME; do`, `[[ =~ ]]`, `&` after a construct, or PowerShell cmdlets like `Get-ChildItem`; built-in `ls` omits `total` header lines. If `fastsh` reports `shell parse error` or `unsupported flag`, fall back immediately to the native shell or bypass a shadowed built-in with `FASTSH_NO_BUILTIN=<tool>`.\n"
     ));
     if include_allow_shell {
         out.push_str(
-            "- Include `# allow-shell` when shell loops/PowerShell cmdlets, interactive TTYs, host-only shell environment variables, long-running (>30s) tasks, or immediate native-shell fallback after `shell parse error` are required while enforcement hooks are active.\n",
+            "- Include `# allow-shell` when unsupported shell syntax (functions, `select`)/PowerShell cmdlets, interactive TTYs, host-only shell environment variables, long-running (>30s) tasks, or immediate native-shell fallback after `shell parse error` are required while enforcement hooks are active.\n",
         );
     }
     out
@@ -873,7 +873,7 @@ export function apply(ctx) {
     ) {
       return undefined;
     }
-    return 'Blocked by fastsh guard: use fastsh MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, or `mcp__fastsh__session`) instead of built-in `bash`/`powershell`/`pwsh`. Include `# allow-shell` (or set `run_in_background: true`) for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, host-only shell env, or fallback after `shell parse error`.';
+    return 'Blocked by fastsh guard: use fastsh MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, or `mcp__fastsh__session`) instead of built-in `bash`/`powershell`/`pwsh`. Include `# allow-shell` (or set `run_in_background: true`) for unsupported shell syntax (functions, `select`)/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, host-only shell env, or fallback after `shell parse error`.';
   });
 }
 "#;
@@ -926,7 +926,7 @@ export default function fastshGuard(pi: PiApi) {
     return {
       block: true,
       reason:
-        "Blocked by fastsh guard: use fastsh MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, or `mcp__fastsh__session`) instead of built-in `bash`/`powershell`/`pwsh`. Include `# allow-shell` (or set `run_in_background: true`) for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, host-only shell env, or fallback after `shell parse error`.",
+        "Blocked by fastsh guard: use fastsh MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, or `mcp__fastsh__session`) instead of built-in `bash`/`powershell`/`pwsh`. Include `# allow-shell` (or set `run_in_background: true`) for unsupported shell syntax (functions, `select`)/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, host-only shell env, or fallback after `shell parse error`.",
     };
   });
 }
@@ -1001,7 +1001,7 @@ export default function fastshGuard(omp: OmpApi) {
     return {
       block: true,
       reason:
-        "Blocked by fastsh guard: use fastsh MCP (`mcp__fastsh_run`, `mcp__fastsh_run_batch`, or `mcp__fastsh_session`) instead of the built-in `bash` tool. Include `# allow-shell` for shell loops/PowerShell cmdlets, interactive TTY sessions, long-running (>30s) tasks, fallback after `shell parse error`, or internal `scheme://` paths fastsh cannot handle.",
+        "Blocked by fastsh guard: use fastsh MCP (`mcp__fastsh_run`, `mcp__fastsh_run_batch`, or `mcp__fastsh_session`) instead of the built-in `bash` tool. Include `# allow-shell` for unsupported shell syntax (functions, `select`)/PowerShell cmdlets, interactive TTY sessions, long-running (>30s) tasks, fallback after `shell parse error`, or internal `scheme://` paths fastsh cannot handle.",
     };
   });
 }
@@ -1051,7 +1051,7 @@ fn deny_json(host: HookHost) -> String {
         HookHost::Antigravity => serde_json::to_string(&json!({
             "decision": "deny",
             "reason": format!(
-                "Blocked by fastsh hook: use fastsh MCP instead of built-in `run_command`: {ANTIGRAVITY_TOOL_ROUTE}. In subagents or /swarm workers without MCP tools, {FASTSH_CLI_FALLBACK}. Include `# allow-shell` for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, host-only shell env, or fallback after `shell parse error`."
+                "Blocked by fastsh hook: use fastsh MCP instead of built-in `run_command`: {ANTIGRAVITY_TOOL_ROUTE}. In subagents or /swarm workers without MCP tools, {FASTSH_CLI_FALLBACK}. Include `# allow-shell` for unsupported shell syntax (functions, `select`)/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, host-only shell env, or fallback after `shell parse error`."
             )
         }))
         .unwrap_or_else(|_| r#"{"decision":"deny","reason":"Use fastsh MCP instead of run_command."}"#.to_string()),
@@ -1059,7 +1059,7 @@ fn deny_json(host: HookHost) -> String {
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
                 "permissionDecision": "deny",
-                "permissionDecisionReason": "Blocked by fastsh hook: use fastsh MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, or `mcp__fastsh__session`) instead of built-in Bash/PowerShell. Include `# allow-shell` (or `run_in_background: true`) for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, or fallback after `shell parse error`."
+                "permissionDecisionReason": "Blocked by fastsh hook: use fastsh MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, or `mcp__fastsh__session`) instead of built-in Bash/PowerShell. Include `# allow-shell` (or `run_in_background: true`) for unsupported shell syntax (functions, `select`)/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, or fallback after `shell parse error`."
             }
         }))
         .unwrap_or_else(|_| "{}".to_string()),
@@ -1067,13 +1067,13 @@ fn deny_json(host: HookHost) -> String {
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
                 "permissionDecision": "deny",
-                "permissionDecisionReason": "Blocked by fastsh hook: use fastsh MCP (run, run_batch, or session) instead of built-in Bash. Include `# allow-shell` (or `run_in_background: true`) for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, or fallback after `shell parse error`."
+                "permissionDecisionReason": "Blocked by fastsh hook: use fastsh MCP (run, run_batch, or session) instead of built-in Bash. Include `# allow-shell` (or `run_in_background: true`) for unsupported shell syntax (functions, `select`)/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, or fallback after `shell parse error`."
             }
         }))
         .unwrap_or_else(|_| "{}".to_string()),
         HookHost::AtomCode => serde_json::to_string(&json!({
             "action": "block",
-            "reason": "Blocked by fastsh hook: use fastsh MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, or `mcp__fastsh__session`) instead of built-in bash. Include `# allow-shell` for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, or fallback after `shell parse error`."
+            "reason": "Blocked by fastsh hook: use fastsh MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, or `mcp__fastsh__session`) instead of built-in bash. Include `# allow-shell` for unsupported shell syntax (functions, `select`)/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, or fallback after `shell parse error`."
         }))
         .unwrap_or_else(|_| r#"{"action":"block","reason":"Use fastsh MCP instead of bash."}"#.to_string()),
     }
