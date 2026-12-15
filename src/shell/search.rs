@@ -2406,6 +2406,7 @@ fn run_rg_files(
 // ============================================================================
 
 pub(super) const FD_FLAGS: &[FlagSpec] = &[
+    FlagSpec::str("changed_within", None, Some("changed-within")),
     FlagSpec::flag("hidden", Some('H'), Some("hidden")),
     FlagSpec::flag("no_ignore", Some('I'), Some("no-ignore")),
     FlagSpec::flag("ignore_case", Some('i'), Some("ignore-case")),
@@ -2457,6 +2458,27 @@ impl ShellCommand for FdCommand {
     }
 }
 
+pub(super) fn fd_changed_within(raw: &str) -> Result<std::time::SystemTime, String> {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    if let Ok(day) = crate::metrics::NaiveDate::parse(raw) {
+        return Ok(UNIX_EPOCH + Duration::from_millis(day.local_start_ms()));
+    }
+    let invalid = || "expected --changed-within YYYY-MM-DD or a duration like 30m, 2h, 1d".to_string();
+    let end = raw.find(|c: char| !c.is_ascii_digit()).ok_or_else(invalid)?;
+    let (amount, unit) = raw.split_at(end);
+    let seconds = match unit.trim() {
+        "s" | "sec" | "second" | "seconds" => 1,
+        "m" | "min" | "minute" | "minutes" => 60,
+        "h" | "hour" | "hours" => 3600,
+        "d" | "day" | "days" => 86400,
+        "w" | "week" | "weeks" => 604800,
+        _ => return Err(invalid()),
+    };
+    let age = amount.parse::<u64>().ok().and_then(|n| n.checked_mul(seconds)).ok_or_else(invalid)?;
+    SystemTime::now().checked_sub(Duration::from_secs(age)).ok_or_else(invalid)
+}
+
 pub(super) fn run_fd_sync(
     args: &[String],
     cwd: &Path,
@@ -2464,6 +2486,7 @@ pub(super) fn run_fd_sync(
 ) -> Result<(i32, String), String> {
     let parsed = PosixArgParser::parse("fd", FD_FLAGS, args, ParseOptions::default())
         .map_err(|e| e.strip_prefix("fd: ").unwrap_or(&e).to_string())?;
+    let changed_within = parsed.last_str("changed_within").map(fd_changed_within).transpose()?;
 
     let hidden = parsed.has("hidden");
     let no_ignore = parsed.has("no_ignore");
@@ -2615,6 +2638,12 @@ pub(super) fn run_fd_sync(
             }
             if let Some(ref rm) = regex_matcher {
                 if !matches!(rm.is_match(target_str.as_bytes()), Ok(true)) {
+                    return;
+                }
+            }
+            if let Some(cutoff) = changed_within {
+                let modified = fs::symlink_metadata(entry.abs_path).and_then(|m| m.modified());
+                if !modified.is_ok_and(|time| time >= cutoff) {
                     return;
                 }
             }
@@ -3316,6 +3345,33 @@ mod tests {
             .unwrap();
         assert_eq!(r_root.exit_code, 0, "{}", r_root.stderr);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fd_changed_within_uses_current_metadata_and_local_dates() {
+        use super::fd_changed_within;
+        use std::fs::{self, File};
+        use std::time::{Duration, SystemTime};
+        let dir = temp_dir("fd_changed");
+        let cwd = dir.to_string_lossy();
+        let old = File::create(dir.join("old.txt")).unwrap();
+        old.set_modified(SystemTime::now() - Duration::from_secs(3 * 86400)).unwrap();
+        fs::write(dir.join("new.txt"), "new").unwrap();
+        for age in ["1d", "48h", "'2 days'", "30m"] {
+            let cmd = format!("fd -t f --changed-within {age} -e txt");
+            let r = crate::shell::run_command_with_root(&cmd, Some(&cwd), None, Some(&dir)).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{}", r.stderr);
+            assert_eq!(r.stdout.trim(), "new.txt");
+        }
+        old.set_modified(SystemTime::now()).unwrap();
+        let r = run_command("fd --changed-within=1d old", Some(&cwd), None).await.unwrap();
+        assert_eq!(r.stdout.trim(), "old.txt");
+        assert!(fd_changed_within("2024-02-29").is_ok());
+        for bad in ["2023-02-29", "yesterday", "1", "18446744073709551615w"] {
+            assert!(fd_changed_within(bad).is_err());
+        }
+        drop(old);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
