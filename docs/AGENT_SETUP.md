@@ -23,7 +23,7 @@
 
 Restart your client (or reload MCP servers), then run `fastsh doctor`.
 
-- **Enforced by `--with-rules`:** Writes task-based usage rules for Antigravity (`trigger: always_on`), Claude Code, Codex CLI, ZCode, DSH, Grok, Hermes (`SOUL.md`), OpenCode, Oh-My-Pi, Pi, OpenClaw (`workspace/AGENTS.md`), MiniMax Code, Kimi Code, Copilot CLI (`copilot-instructions.md`), CodeBuddy / WorkBuddy Code (`CODEBUDDY.md`), Qoder CLI, Strata (`data/agent/home/AGENTS.md`), and AtomCode (`ATOMCODE.md`), plus `PreToolUse` hooks/guards (`hooks.json`, `settings.json`, `.zcode/cli/config.json`, `fastsh-guard.mjs` + `cordis.patch.yml` for DSH/Strata, or `extensions/fastsh-guard.ts` for Oh-My-Pi/Pi) calling `fastsh hook <antigravity|claude-code|zcode|atomcode>` (or in-process guards for DSH/Strata/Oh-My-Pi/Pi) to prevent accidental PowerShell/Bash fallbacks. Rules and hooks are installed only when `fastsh` MCP is detected and configured for that host (`# allow-shell` guidance is emitted only when hooks are enabled), and hooks fail open (`ask` / `{}` / `{"action":"allow"}`) if `fastsh` MCP is unconfigured, on missing binary, daemons, `FASTSH_DISABLE_HOOK=1`, or commands containing `# allow-shell`.
+- **Enforced by `--with-rules`:** Writes task-based usage rules for Antigravity (`trigger: always_on`), Claude Code, Codex CLI, ZCode, DSH, Grok, Hermes (`SOUL.md`), OpenCode, Oh-My-Pi, Pi, OpenClaw (`workspace/AGENTS.md`), MiniMax Code, Kimi Code, Copilot CLI (`copilot-instructions.md`), CodeBuddy / WorkBuddy Code (`CODEBUDDY.md`), Qoder CLI, Strata (`data/agent/home/AGENTS.md`), AtomCode (`ATOMCODE.md`), and Crush (`CRUSH.md`), plus `PreToolUse` hooks/guards (`hooks.json`, `settings.json`, `.zcode/cli/config.json`, `fastsh-guard.mjs` + `cordis.patch.yml` for DSH/Strata, or `extensions/fastsh-guard.ts` for Oh-My-Pi/Pi) calling `fastsh hook <antigravity|claude-code|zcode|atomcode>` (or in-process guards for DSH/Strata/Oh-My-Pi/Pi) to prevent accidental PowerShell/Bash fallbacks. Rules and hooks are installed only when `fastsh` MCP is detected and configured for that host (`# allow-shell` guidance is emitted only when hooks are enabled), and hooks fail open (`ask` / `{}` / `{"action":"allow"}`) if `fastsh` MCP is unconfigured, on missing binary, daemons, `FASTSH_DISABLE_HOOK=1`, or commands containing `# allow-shell`.
 - **Explicit self-update:** Run `fastsh update --check` to check for a newer GitHub release or `fastsh update` to download, verify against `SHA256SUMS.txt`, and swap in place (never runs automatically; refuses dev/Scoop/winget-managed paths).
 - **Clean uninstall:** Removes `fastsh` MCP entries, installed rules, `fastsh` hook entries, and the Start Menu shortcut (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\fastsh.lnk`):
   ```powershell
@@ -76,12 +76,15 @@ Print `<FASTSH_EXE>` first (`$env:LOCALAPPDATA\fastsh\fastsh.exe` — clients do
 | **MiniMax Code** | `%MINIMAX_DATA_DIR%\mcp.json` *(else `%MAVIS_DATA_DIR%`, else `%USERPROFILE%\.minimax-<MINIMAX_PROFILE>` for a named profile, default `%USERPROFILE%\.minimax\mcp.json`; standard JSON shape below)* | `<data dir>\AGENTS.md` |
 | **Kimi Code** | `%KIMI_CODE_HOME%\mcp.json` *(default `%USERPROFILE%\.kimi-code\mcp.json`; standard JSON shape below)* | `%KIMI_CODE_HOME%\AGENTS.md` |
 | **Copilot CLI** | `%COPILOT_HOME%\mcp-config.json` *(default `%USERPROFILE%\.copilot\mcp-config.json`; Copilot local JSON below)* | `%COPILOT_HOME%\copilot-instructions.md` |
-| **CodeBuddy** *(incl. WorkBuddy Code)* | `%CODEBUDDY_CONFIG_DIR%\.mcp.json` *(default `%USERPROFILE%\.codebuddy\.mcp.json`; an existing deprecated `mcp.json` is updated in place when `.mcp.json` is absent, so it is never shadowed; standard JSON shape below)* | `%CODEBUDDY_CONFIG_DIR%\CODEBUDDY.md` |
+| **CodeBuddy** *(incl. WorkBuddy Code; standalone WorkBuddy is a separate row below)* | `%CODEBUDDY_CONFIG_DIR%\.mcp.json` *(default `%USERPROFILE%\.codebuddy\.mcp.json`; an existing deprecated `mcp.json` is updated in place when `.mcp.json` is absent, so it is never shadowed; standard JSON shape below)* | `%CODEBUDDY_CONFIG_DIR%\CODEBUDDY.md` |
 | **Qoder CLI** | `%QODER_CONFIG_DIR%\settings.json` *(default `%USERPROFILE%\.qoder\settings.json`; standard JSON shape below)* | `%QODER_CONFIG_DIR%\AGENTS.md` |
 | **Strata** | `%STRATA_HOME%\data\agent\home\profiles\web\cordis.patch.yml` *(default `%USERPROFILE%\.strata\...`; embedded DSH `web` profile, Cordis YAML below)* | `%STRATA_HOME%\data\agent\home\AGENTS.md` |
 | **AtomCode** | `%ATOMCODE_HOME%\mcp.json` *(default `%USERPROFILE%\.atomcode\mcp.json`; standard JSON shape below; map-based `PreToolUse` hook written to `hooks.json`)* | `%ATOMCODE_HOME%\ATOMCODE.md` |
+| **Crush** | `%XDG_CONFIG_HOME%\crush\crush.json` *(default `%USERPROFILE%\.config\crush\crush.json`; `mcp` map, JSON below; see the Crush note)* | `%XDG_CONFIG_HOME%\crush\CRUSH.md` |
+| **Trae CN** | `%APPDATA%\Trae CN\User\mcp.json` *(standard JSON shape below; path reported in [#131](https://github.com/QwinkleTee/fastsh/issues/131))* | Project / Custom Instructions |
+| **WorkBuddy** *(standalone, not WorkBuddy Code)* | `%USERPROFILE%\.workbuddy\mcp.json` *(user-level file per the [official MCP guide](https://www.codebuddy.cn/docs/workbuddy/From-Beginner-to-Expert-Guide/Function-Description/MCP-Guide); standard JSON shape below)* | Project / Custom Instructions |
 
-Standard JSON clients (`Antigravity`, `Claude Code`, `Claude Desktop`, `Cursor`, `Devin`, `Windsurf`, `Pi`, `MiniMax Code`, `Kimi Code`, `CodeBuddy`, `Qoder CLI`, `AtomCode`; add `"--root", "C:\\my\\repo"` to `args` to fence built-ins):
+Standard JSON clients (`Antigravity`, `Claude Code`, `Claude Desktop`, `Cursor`, `Devin`, `Windsurf`, `Pi`, `MiniMax Code`, `Kimi Code`, `CodeBuddy`, `Qoder CLI`, `AtomCode`, `Trae CN`, `WorkBuddy`; add `"--root", "C:\\my\\repo"` to `args` to fence built-ins):
 
 ```json
 {
@@ -94,6 +97,18 @@ Standard JSON clients (`Antigravity`, `Claude Code`, `Claude Desktop`, `Cursor`,
 **AtomCode on Windows.** Run `fastsh install --only atomcode --with-rules` again to upgrade an older hook. The installer uses Windows PowerShell for executable paths with spaces or special characters. To verify enforcement, run `atomcode hooks test PreToolUse` and check the hook's status and JSON output. AtomCode 5.2.10 can exit successfully even when the hook fails to start.
 
 The installer preserves a user-defined `hooks.fastsh-enforce` and reports the conflict. If `mcpServers.fastsh.disabled` is `true`, installation skips the AtomCode configuration, rules and hooks. An existing fastsh hook lets bash through while MCP is disabled.
+
+Crush (`%XDG_CONFIG_HOME%\crush\crush.json`; schema: <https://github.com/charmbracelet/crush/blob/main/schema.json>):
+
+```json
+{
+  "mcp": {
+    "fastsh": { "type": "stdio", "command": "<FASTSH_EXE>", "args": ["mcp"] }
+  }
+}
+```
+
+**Crush note.** Crush now prefers the Bash-based `crushrc`; `crush.json` is deprecated but still read and merged with it (a folder holding both logs a warning). The installer writes only `crush.json`, honors `XDG_CONFIG_HOME`, and does not honor `CRUSH_GLOBAL_CONFIG`. An entry with `"disabled": true` is treated as not configured and skips rules. **Trae (international)** is not supported yet: its global path (`%APPDATA%\Trae\User\mcp.json`) is only confirmed by third-party sources. **WorkBuddy** rules are not written because no rules file is documented.
 
 Oh-My-Pi (`%USERPROFILE%\.omp\agent\mcp.json`):
 
@@ -214,7 +229,7 @@ DSH (`~/.dsh/profiles/web/cordis.patch.yml`) & Strata (`%STRATA_HOME%\data\agent
 | `CODEX_HOME` | Override Codex CLI config & `AGENTS.md` directory (supports `~`; default `%USERPROFILE%\.codex`) | `~/.codex` |
 | `CLAUDE_CONFIG_DIR` | Override Claude Code config directory for `.claude.json`, `rules\fastsh.md`, and `settings.json` (supports `~`; default `.claude.json` in `%USERPROFILE%`, rules & settings in `%USERPROFILE%\.claude`) | `D:\claude-config` |
 | `HERMES_HOME` | Override Hermes agent config directory (supports `~`; default `%LOCALAPPDATA%\hermes`) | `~/.hermes` |
-| `XDG_CONFIG_HOME` | Override XDG config root for OpenCode & Muse (supports `~`; default `%USERPROFILE%\.config`) | `~/.config` |
+| `XDG_CONFIG_HOME` | Override XDG config root for OpenCode, Muse & Crush (supports `~`; default `%USERPROFILE%\.config`) | `~/.config` |
 | `PI_CODING_AGENT_DIR` | Override Pi agent config directory (supports `~`; default `%USERPROFILE%\.pi\agent`) | `~/.pi/agent` |
 | `PI_CONFIG_DIR` / `OMP_PROFILE` | Override Oh-My-Pi root dir name (default `.omp`) and active profile (`~/.omp/profiles/<name>/agent`) | `work` |
 | `OPENCLAW_STATE_DIR` / `OPENCLAW_HOME` / `OPENCLAW_PROFILE` | OpenClaw state directory: `OPENCLAW_STATE_DIR` wins; otherwise `<OPENCLAW_HOME or %USERPROFILE%>\.openclaw[-<profile>]` (supports `~`) | `~/.openclaw` |
