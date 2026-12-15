@@ -172,6 +172,20 @@ fn matches_single_type(ext_lower: &str, t: &str) -> bool {
     }
 }
 
+pub(crate) enum FileTypes {
+    Builtin(Vec<String>),
+    Custom(ignore::types::Types),
+}
+
+impl FileTypes {
+    fn matches(&self, path: &Path, ext_lower: &str) -> bool {
+        match self {
+            Self::Builtin(types) => matches_types(ext_lower, types),
+            Self::Custom(types) => !types.matched(path, false).is_ignore(),
+        }
+    }
+}
+
 fn matches_types(ext_lower: &str, types: &[String]) -> bool {
     if types.is_empty() {
         return true;
@@ -205,7 +219,7 @@ pub(crate) struct WalkConfig<'a> {
     pub no_ignore: bool,
     pub max_depth: Option<usize>,
     pub globs: &'a [String],
-    pub types: &'a [String],
+    pub types: &'a FileTypes,
 }
 
 #[derive(Clone, Debug)]
@@ -456,7 +470,7 @@ impl WorkspaceWalk {
                                         {
                                             continue;
                                         }
-                                        if !matches_types(&e.ext_lower, cfg.types) {
+                                        if !cfg.types.matches(&e.abs_path, &e.ext_lower) {
                                             continue;
                                         }
                                         if let Some(ov_ref) = ov {
@@ -694,7 +708,7 @@ impl WorkspaceWalk {
                     if files_only && !is_f {
                         return WalkState::Continue;
                     }
-                    if !matches_types(&ext_lower, cfg.types) {
+                    if !cfg.types.matches(path, &ext_lower) {
                         return WalkState::Continue;
                     }
                     if let Some(ov_ref) = ov {
@@ -859,6 +873,7 @@ impl WorkspaceWalk {
 // ============================================================================
 
 pub(super) const RG_FLAGS: &[FlagSpec] = &[
+    FlagSpec::str("type_add", None, Some("type-add")),
     FlagSpec::flag("ignore_case", Some('i'), Some("ignore-case")),
     FlagSpec::flag("smart_case", Some('S'), Some("smart-case")),
     FlagSpec::flag("case_sensitive", Some('s'), Some("case-sensitive")),
@@ -1543,14 +1558,29 @@ pub(super) fn run_search_sync(
         }
     }
     let globs: Vec<String> = parsed.strs("glob").into_iter().map(str::to_string).collect();
-    let mut types: Vec<String> = parsed
-        .strs("type")
-        .into_iter()
-        .map(|t| t.to_ascii_lowercase())
-        .collect();
-    for t in parsed.strs("type_not") {
-        types.push(format!("!{}", t.to_ascii_lowercase()));
-    }
+    let types = if parsed.has("type_add") {
+        // Use ripgrep's type matcher for custom definitions, without changing
+        // the extension shorthand or cost of ordinary searches.
+        let mut builder = ignore::types::TypesBuilder::new();
+        builder.add_defaults();
+        for def in parsed.strs("type_add") {
+            builder.add_def(def).map_err(|e| (2, format!("rg: invalid --type-add: {e}")))?;
+        }
+        for t in parsed.strs("type") {
+            builder.select(t);
+        }
+        for t in parsed.strs("type_not") {
+            builder.negate(t);
+        }
+        FileTypes::Custom(builder.build().map_err(|e| (2, format!("rg: {e}")))?)
+    } else {
+        let mut types: Vec<String> = parsed.strs("type").into_iter()
+            .map(|t| t.to_ascii_lowercase()).collect();
+        for t in parsed.strs("type_not") {
+            types.push(format!("!{}", t.to_ascii_lowercase()));
+        }
+        FileTypes::Builtin(types)
+    };
     let mut patterns: Vec<String> = parsed
         .strs("regexp")
         .into_iter()
@@ -2139,7 +2169,7 @@ fn run_rg_counts(
     no_messages: bool,
     max_depth: Option<usize>,
     globs: &[String],
-    types: &[String],
+    types: &FileTypes,
     has_stdin: bool,
     stdin: Option<&mut ShellPipeReader>,
     ctx: &ExecCtx,
@@ -2369,7 +2399,7 @@ fn run_rg_files(
     no_ignore: bool,
     max_depth: Option<usize>,
     globs: &[String],
-    types: &[String],
+    types: &FileTypes,
     ctx: &ExecCtx,
 ) -> Result<(i32, String, String), (i32, String)> {
     let walk_cfg = WalkConfig {
@@ -2598,7 +2628,7 @@ pub(super) fn run_fd_sync(
         no_ignore,
         max_depth,
         globs: &excludes,
-        types: &[],
+        types: &FileTypes::Builtin(Vec::new()),
     };
     let ov_base = WorkspaceWalk::override_base(&roots, cwd);
     let ov = WorkspaceWalk::compile_overrides(ov_base, &excludes)?;
@@ -3293,6 +3323,32 @@ mod tests {
         // In BRE a bare `|` is literal, so plain `foo|bar` does not alternate.
         let r = run_command(r"echo bar | grep 'foo|bar'", None, None).await.unwrap();
         assert_eq!(r.exit_code, 1, "{}", r.stdout);
+    }
+
+    #[tokio::test]
+    async fn rg_type_add_applies_to_fresh_and_cached_searches() {
+        let dir = temp_dir("type_add");
+        let cwd = dir.to_string_lossy();
+        for name in ["a.txt", "b.log", "c.rs", "Makefile"] {
+            std::fs::write(dir.join(name), "match\n").unwrap();
+        }
+        for (args, names) in [
+            ("--type-add 'example:*.txt' -t example match .", vec!["a.txt"]),
+            ("--type-add 'x:*.{txt,log}' --type-add x:Makefile -tx --files .", vec!["a.txt", "b.log", "Makefile"]),
+            ("--type-add 'x:*.rs' -Tx --files .", vec!["a.txt", "b.log", "Makefile"]),
+            ("--type-add 'rust:*.txt' -trust --files .", vec!["a.txt", "c.rs"]),
+        ] {
+            let cmd = format!("rg {args}");
+            let r = crate::shell::run_command_with_root(&cmd, Some(&cwd), None, Some(&dir)).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd}: {}", r.stderr);
+            assert_eq!(r.stdout.lines().count(), names.len(), "{cmd}: {}", r.stdout);
+            for name in names {
+                assert!(r.stdout.contains(name), "{cmd}: {}", r.stdout);
+            }
+        }
+        let bad = crate::shell::run_command_with_root("rg --type-add invalid match .", Some(&cwd), None, Some(&dir)).await.unwrap();
+        assert_eq!(bad.exit_code, 2);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

@@ -3574,7 +3574,7 @@ pub(crate) fn run_outline_sync(
                 no_ignore: false,
                 max_depth: None,
                 globs: &[],
-                types: &[],
+                types: &crate::shell::search::FileTypes::Builtin(Vec::new()),
             };
             let outcome = match WorkspaceWalk::collect_files(&walk_cfg, ctx, true, false) {
                 Ok(o) => o,
