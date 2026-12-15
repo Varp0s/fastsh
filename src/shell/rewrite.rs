@@ -3,7 +3,153 @@
 
 use std::borrow::Cow;
 
-use super::preprocess::{find_arith_close, find_param_close};
+use super::preprocess::{
+    contains_heredoc_redirect, find_arith_close, find_param_close, parse_heredoc_redirect,
+    scan_heredoc_body,
+};
+
+pub(super) const HEREDOC_SHAPE_MSG: &str = "shell parse error: this heredoc form is not supported (only `cmd <<EOF`, `<<'EOF'` and `<<-EOF` at the start of a pipeline, with at most one per command, and no `$(...)` or backticks in an unquoted body); use `printf '...' | cmd` instead";
+
+/// `cmd <<EOF ... EOF` -> `printf '%s' 'body' | cmd`. Quoted delimiters keep the body literal
+/// (single-quoted); unquoted ones become a double-quoted string so `$VAR` / `${VAR}` expand.
+/// Unquoted bodies take the double-quote path rewrite (Windows backslashes become `/`): quote the
+/// delimiter for literal text. Shortcut: the body travels as one command-line argument, so very large heredocs hit the
+/// command length limit; use a file for those.
+pub(super) fn rewrite_heredocs(cmd: &str) -> Result<Cow<'_, str>, String> {
+    if !contains_heredoc_redirect(cmd) {
+        return Ok(Cow::Borrowed(cmd));
+    }
+    let bytes = cmd.as_bytes();
+    let n = bytes.len();
+    let mut out: Vec<u8> = Vec::with_capacity(n + 64);
+    let (mut seg_start, mut piped, mut seg_has_hd) = (0usize, false, false);
+    let mut pending: Option<(usize, usize)> = None;
+    let mut i = 0usize;
+    while i < n {
+        if let Some((nl, resume)) = pending {
+            if i == nl {
+                out.push(b'\n');
+                i = resume;
+                pending = None;
+                (seg_start, piped, seg_has_hd) = (out.len(), false, false);
+                continue;
+            }
+        }
+        let b = bytes[i];
+        let rest = &bytes[i..];
+        if b == b'\'' {
+            let end = memchr::memchr(b'\'', &bytes[i + 1..]).map_or(n, |p| i + 2 + p);
+            out.extend_from_slice(&bytes[i..end]);
+            i = end;
+        } else if b == b'"' || b == b'`' {
+            let mut j = i + 1;
+            while j < n && bytes[j] != b {
+                j += if bytes[j] == b'\x5c' { 2 } else { 1 };
+            }
+            let end = (j + 1).min(n);
+            out.extend_from_slice(&bytes[i..end]);
+            i = end;
+        } else if b == b'\x5c' {
+            let end = (i + 2).min(n);
+            out.extend_from_slice(&bytes[i..end]);
+            i = end;
+        } else if rest.starts_with(b"$((") {
+            let end = find_arith_close(cmd, i).unwrap_or(i + 3);
+            out.extend_from_slice(&bytes[i..end]);
+            i = end;
+        } else if rest.starts_with(b"${") {
+            let end = find_param_close(cmd, i, false).unwrap_or(i + 2);
+            out.extend_from_slice(&bytes[i..end]);
+            i = end;
+        } else if b == b'#' && (i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'\n' | b';' | b'|' | b'&' | b'(')) {
+            let end = memchr::memchr(b'\n', rest).map_or(n, |p| i + p);
+            out.extend_from_slice(&bytes[i..end]);
+            i = end;
+        } else if rest.starts_with(b"<<<") {
+            out.extend_from_slice(b"<<<");
+            i += 3;
+        } else if rest.starts_with(b"<<") {
+            let hd = parse_heredoc_redirect(bytes, i);
+            if hd.delim.is_empty() || piped || seg_has_hd {
+                return Err(HEREDOC_SHAPE_MSG.to_string());
+            }
+            let Some(nl) = memchr::memchr(b'\n', &bytes[hd.end..]).map(|p| hd.end + p) else {
+                return Err("shell parse error: heredoc has no body (missing newline after the delimiter)".to_string());
+            };
+            let (body_end, resume) = scan_heredoc_body(bytes, nl + 1, &hd.delim, hd.strip_tabs);
+            let mut body = bytes[nl + 1..body_end].to_vec();
+            if hd.strip_tabs {
+                body = body.split_inclusive(|&c| c == b'\n').flat_map(|l| l.iter().copied().skip_while(|&c| c == b'\t')).collect();
+            }
+            let payload = if hd.quoted {
+                let mut p = vec![b'\''];
+                for &c in &body {
+                    if c == b'\'' {
+                        p.extend_from_slice(b"'\x5c''");
+                    } else {
+                        p.push(c);
+                    }
+                }
+                p.push(b'\'');
+                p
+            } else {
+                if memchr::memmem::find(&body, b"$(").is_some() || memchr::memchr(b'`', &body).is_some() {
+                    return Err(HEREDOC_SHAPE_MSG.to_string());
+                }
+                let mut p = vec![b'"'];
+                let mut k = 0;
+                while k < body.len() {
+                    match body[k] {
+                        b'"' => p.extend_from_slice(b"\x5c\""),
+                        b'\x5c' => match body.get(k + 1) {
+                            Some(b'\n') => k += 1,
+                            Some(&nx) if matches!(nx, b'$' | b'\x5c') => {
+                                p.extend_from_slice(&[b'\x5c', nx]);
+                                k += 1;
+                            }
+                            _ => p.extend_from_slice(b"\x5c\x5c"),
+                        },
+                        c => p.push(c),
+                    }
+                    k += 1;
+                }
+                p.push(b'"');
+                p
+            };
+            let mut prefix = b"printf '%s' ".to_vec();
+            prefix.extend_from_slice(&payload);
+            prefix.extend_from_slice(b" | ");
+            out.splice(seg_start..seg_start, prefix);
+            pending = Some((nl, resume));
+            seg_has_hd = true;
+            i = hd.end;
+        } else {
+            match b {
+                b'\n' | b';' | b'(' => {
+                    out.push(b);
+                    i += 1;
+                    (seg_start, piped, seg_has_hd) = (out.len(), false, false);
+                }
+                b'&' if i > 0 && matches!(bytes[i - 1], b'<' | b'>') => {
+                    out.push(b);
+                    i += 1;
+                }
+                b'&' | b'|' => {
+                    let two = bytes.get(i + 1) == Some(&b);
+                    let len = if two || (b == b'|' && bytes.get(i + 1) == Some(&b'&')) { 2 } else { 1 };
+                    out.extend_from_slice(&bytes[i..i + len]);
+                    i += len;
+                    (seg_start, piped, seg_has_hd) = (out.len(), b == b'|' && !two, false);
+                }
+                _ => {
+                    out.push(b);
+                    i += 1;
+                }
+            }
+        }
+    }
+    String::from_utf8(out).map(Cow::Owned).map_err(|e| e.to_string())
+}
 
 pub(super) const BRACE_GROUP_HINT: &str = "Hint: write the group as a subshell `( cmd1; cmd2 )` or fan out with `run_batch`.";
 

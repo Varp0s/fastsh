@@ -5538,15 +5538,17 @@ mod tests {
         assert_eq!(r_test.exit_code, 0, "stderr={}", r_test.stderr);
         assert_eq!(r_test.stdout.trim(), "YES");
 
-        // 5. #94: heredocs emit clear error without false ${...} expansion; << in arith/quotes & <<< unaffected
-        let err_hd = run_command("cat <<'EOF'\n${foo.bar}\nEOF", Some(&root_s), Some(5_000))
+        // 5. #94: quoted heredocs stay literal (no false ${...} expansion); unsupported shapes
+        // still get one clear error; << in arith/quotes & <<< unaffected
+        let r_hd = run_command("cat <<'EOF'\n${foo.bar}\nEOF", Some(&root_s), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r_hd.stdout.trim(), "${foo.bar}", "err={}", r_hd.stderr);
+        let err_hd = run_command("echo x | cat <<EOF\nhi\nEOF", Some(&root_s), Some(5_000))
             .await
             .unwrap_err()
             .to_string();
-        assert!(
-            err_hd.contains("heredocs (<<) are not supported"),
-            "err={err_hd}"
-        );
+        assert!(err_hd.contains("heredoc form is not supported"), "err={err_hd}");
         let r_sh = run_command("echo $((1 << 2)) '<<'", Some(&root_s), Some(5_000))
             .await
             .unwrap();

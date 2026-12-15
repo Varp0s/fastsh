@@ -1111,7 +1111,7 @@ impl ShellScanFrame {
 /// User-facing error for heredoc input: `deno_task_shell` 0.33 has no heredoc support and
 /// would otherwise report the opaque `Expected redirect path`.
 pub(super) const HEREDOC_UNSUPPORTED_MSG: &str =
-    "shell parse error: heredocs (<<) are not supported; pass via -c/-e or a temp file";
+    "shell parse error: this heredoc form is not supported; use `printf '...' | cmd` instead";
 
 /// A parsed `<<WORD` / `<<-WORD` heredoc redirect operator.
 pub(super) struct HeredocRedirect {

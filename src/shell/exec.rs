@@ -5297,7 +5297,8 @@ pub(super) async fn run_command_with_root_env_and_files_cancel_opts(
         ));
     }
 
-    let sugar = super::rewrite::rewrite_brace_groups(cmd).map_err(anyhow::Error::msg)?;
+    let hd_rewritten = super::rewrite::rewrite_heredocs(cmd).map_err(anyhow::Error::msg)?;
+    let sugar = super::rewrite::rewrite_brace_groups(&hd_rewritten).map_err(anyhow::Error::msg)?;
     let cmd: &str = &sugar;
     validate_shell_complexity(cmd).map_err(anyhow::Error::msg)?;
     let normalized_cmd = preprocess_command_cow(cmd);

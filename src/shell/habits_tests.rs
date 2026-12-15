@@ -148,3 +148,29 @@ async fn rg_multiline_matches_across_lines_and_numbers_each_line() {
     assert_ne!(c, 0);
     let _ = fs::remove_dir_all(d);
 }
+
+#[tokio::test]
+async fn heredocs_feed_stdin_for_quoted_unquoted_and_tab_stripped_forms() {
+    let d = tmp("heredoc");
+    let cases: &[(&str, &str)] = &[
+        ("cat <<EOF\nhello\nworld\nEOF", "hello\nworld\n"),
+        ("X=42; cat <<EOF\nv=$X \"q\" 'a'\nEOF", "v=42 \"q\" 'a'\n"),
+        ("cat <<'EOF'\n$X and ${Y} and `z` and 'q'\nEOF", "$X and ${Y} and `z` and 'q'\n"),
+        ("cat <<-EOF\n\tindented\n\tEOF", "indented\n"),
+        ("cat <<EOF | wc -l\na\nb\nc\nEOF", "3\n"),
+        ("cat <<EOF > out.txt\nsaved\nEOF\ncat out.txt", "saved\n"),
+        ("echo first; cat <<EOF\nbody\nEOF\necho last", "first\nbody\nlast\n"),
+        ("grep b <<EOF\na\nb\nEOF", "b\n"),
+        ("cat <<'EOF'\nC:\\temp\\x and \\$X\nEOF", "C:\\temp\\x and \\$X\n"),
+        ("echo $((1 << 2))", "4\n"),
+    ];
+    for (cmd, want) in cases {
+        let (o, e, c) = run(&d, cmd).await;
+        assert_eq!((o.as_str(), c), (*want, 0), "{cmd:?}: {e}");
+    }
+    for bad in ["echo x | cat <<EOF\nhi\nEOF", "cat <<A <<B\nx\nA\ny\nB", "cat <<EOF\n$(echo hi)\nEOF"] {
+        let err = run_command(bad, Some(&d.to_string_lossy()), Some(5_000)).await.unwrap_err().to_string();
+        assert!(err.contains("heredoc form is not supported"), "{bad:?}: {err}");
+    }
+    let _ = fs::remove_dir_all(d);
+}
