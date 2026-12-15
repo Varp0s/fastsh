@@ -864,6 +864,7 @@ pub(super) const RG_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("case_sensitive", Some('s'), Some("case-sensitive")),
     FlagSpec::flag("fixed_strings", Some('F'), Some("fixed-strings")),
     FlagSpec::flag("word_regexp", Some('w'), Some("word-regexp")),
+    FlagSpec::flag("line_regexp", Some('x'), Some("line-regexp")),
     FlagSpec::flag("invert_match", Some('v'), Some("invert-match")),
     FlagSpec::flag("line_number", Some('n'), Some("line-number")),
     FlagSpec::flag("no_line_number", Some('N'), Some("no-line-number")),
@@ -1490,6 +1491,7 @@ pub(super) fn run_search_sync(
     // and `rg` keep extended / literal syntax untouched.
     let basic_regexp = !is_rg && !fixed_strings && !parsed.has("extended_regexp");
     let word_regexp = parsed.has("word_regexp");
+    let line_regexp = parsed.has("line_regexp");
     let invert_match = parsed.has("invert_match");
     let show_line_numbers = match parsed.last_of(&["line_number", "no_line_number"]) {
         Some("line_number") => Some(true),
@@ -1633,6 +1635,7 @@ pub(super) fn run_search_sync(
             fixed_strings,
             case_mode,
             word_regexp,
+            line_regexp,
             hidden,
             no_ignore,
             text_mode,
@@ -1656,6 +1659,9 @@ pub(super) fn run_search_sync(
     case_mode.apply(&mut builder);
     if word_regexp {
         builder.word(true);
+    }
+    if line_regexp {
+        builder.whole_line(true);
     }
     let matcher = builder
         .build_many(matcher_patterns)
@@ -2124,6 +2130,7 @@ fn run_rg_counts(
     fixed_strings: bool,
     case_mode: CaseMode,
     word_regexp: bool,
+    line_regexp: bool,
     hidden: bool,
     no_ignore: bool,
     text_mode: bool,
@@ -2154,8 +2161,11 @@ fn run_rg_counts(
         CaseMode::Sensitive => Some(false),
     };
     let all_ascii = patterns.iter().all(|p| p.is_ascii());
-    let use_ac =
-        fixed_strings && !word_regexp && ac_ci.is_some() && (ac_ci == Some(false) || all_ascii);
+    let use_ac = fixed_strings
+        && !word_regexp
+        && !line_regexp
+        && ac_ci.is_some()
+        && (ac_ci == Some(false) || all_ascii);
     let ac = if use_ac {
         let ci = ac_ci.unwrap();
         Some(
@@ -2177,6 +2187,9 @@ fn run_rg_counts(
                 case_mode.apply(&mut b);
                 if word_regexp {
                     b.word(true);
+                }
+                if line_regexp {
+                    b.whole_line(true);
                 }
                 b.build(pattern)
                     .map_err(|e| (2, format!("rg: invalid pattern '{original}': {e}")))
@@ -2695,7 +2708,7 @@ pub(super) fn check_find_unsupported_expr(args: &[String]) -> Option<String> {
     while i < args.len() {
         match args[i].as_str() {
             "!" | "-not" | "-print" | "-a" | "-and" => i += 1,
-            "-maxdepth" | "-mindepth" | "-type" | "-name" | "-iname" | "-path" => {
+            "-maxdepth" | "-mindepth" | "-type" | "-name" | "-iname" | "-path" | "-size" => {
                 i += 2;
             }
             "-exec" => {
@@ -2709,6 +2722,65 @@ pub(super) fn check_find_unsupported_expr(args: &[String]) -> Option<String> {
         }
     }
     None
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SizeCmp {
+    Less,
+    Equal,
+    Greater,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SizeFilter {
+    negated: bool,
+    cmp: SizeCmp,
+    /// Threshold in units (see [`parse_find_size`]).
+    n: u64,
+    /// Bytes per unit.
+    unit: u64,
+}
+
+impl SizeFilter {
+    /// GNU `find` rounds the entry size up to whole units before comparing.
+    fn matches(&self, len: u64) -> bool {
+        let units = len.saturating_add(self.unit - 1) / self.unit;
+        let hit = match self.cmp {
+            SizeCmp::Less => units < self.n,
+            SizeCmp::Equal => units == self.n,
+            SizeCmp::Greater => units > self.n,
+        };
+        hit != self.negated
+    }
+}
+
+/// Parse a GNU `find -size` operand: `[+-]N[cwbkMG]`.
+///
+/// `c` is bytes, `w` 2-byte words, `b` 512-byte blocks (the default), and
+/// `k`/`M`/`G` are 1024-based. As in GNU `find`, sizes round up to whole units,
+/// so `-size 1k` matches a 1-byte file but `-size -1k` only matches an empty one.
+fn parse_find_size(v: &str) -> Result<(SizeCmp, u64, u64), String> {
+    let (cmp, rest) = match v.as_bytes().first() {
+        Some(b'+') => (SizeCmp::Greater, &v[1..]),
+        Some(b'-') => (SizeCmp::Less, &v[1..]),
+        _ => (SizeCmp::Equal, v),
+    };
+    let (digits, unit) = match rest.as_bytes().last() {
+        Some(b'c') => (&rest[..rest.len() - 1], 1),
+        Some(b'w') => (&rest[..rest.len() - 1], 2),
+        Some(b'b') => (&rest[..rest.len() - 1], 512),
+        Some(b'k') => (&rest[..rest.len() - 1], 1024),
+        Some(b'M') => (&rest[..rest.len() - 1], 1024 * 1024),
+        Some(b'G') => (&rest[..rest.len() - 1], 1024 * 1024 * 1024),
+        _ => (rest, 512),
+    };
+    if digits.is_empty() {
+        return Err(format!("invalid -size '{v}'"));
+    }
+    let n: u64 = digits
+        .parse()
+        .map_err(|_| format!("invalid -size '{v}'"))?;
+    Ok((cmp, n, unit))
 }
 
 pub(super) fn run_find_sync(
@@ -2741,6 +2813,7 @@ pub(super) fn run_find_sync(
     let mut type_filter: Option<(bool, char)> = None;
     let mut name_filters: Vec<(bool, bool, glob::Pattern)> = Vec::new();
     let mut path_filters: Vec<(bool, glob::Pattern)> = Vec::new();
+    let mut size_filters: Vec<SizeFilter> = Vec::new();
     let mut exec_cmd: Option<(String, Vec<String>, bool)> = None;
 
     let mut next_negated = false;
@@ -2800,6 +2873,19 @@ pub(super) fn run_find_sync(
                 next_negated = false;
                 i += 1;
             }
+            "-size" => {
+                i += 1;
+                let v = args.get(i).ok_or("-size requires a value")?;
+                let (cmp, n, unit) = parse_find_size(v)?;
+                size_filters.push(SizeFilter {
+                    negated: next_negated,
+                    cmp,
+                    n,
+                    unit,
+                });
+                next_negated = false;
+                i += 1;
+            }
             "-exec" => {
                 i += 1;
                 let mut cmd_parts = Vec::new();
@@ -2841,6 +2927,7 @@ pub(super) fn run_find_sync(
     let type_filter = Arc::new(type_filter);
     let name_filters = Arc::new(name_filters);
     let path_filters = Arc::new(path_filters);
+    let size_filters = Arc::new(size_filters);
     let cwd_owned = cwd.to_path_buf();
     let single_root_prefix = if roots.len() == 1 {
         Some(Arc::new((
@@ -2870,6 +2957,7 @@ pub(super) fn run_find_sync(
         let type_filter = type_filter.clone();
         let name_filters = name_filters.clone();
         let path_filters = path_filters.clone();
+        let size_filters = size_filters.clone();
         let cwd_owned = cwd_owned.clone();
         let single_root_prefix = single_root_prefix.clone();
         let ctx_worker = ctx.clone();
@@ -2908,6 +2996,16 @@ pub(super) fn run_find_sync(
                     _ => false,
                 };
                 if m == neg {
+                    return WalkState::Continue;
+                }
+            }
+
+            if !size_filters.is_empty() {
+                let len = match e.metadata() {
+                    Ok(m) => m.len(),
+                    Err(_) => return WalkState::Continue,
+                };
+                if !size_filters.iter().all(|f| f.matches(len)) {
                     return WalkState::Continue;
                 }
             }
@@ -3236,6 +3334,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rg_line_regexp_requires_the_whole_line() {
+        let dir = temp_dir("line_regexp");
+        std::fs::write(dir.join("f.txt"), "foo\nfoobar\n foo \nbar\n").unwrap();
+        std::fs::write(dir.join("lit.txt"), "a.b\naxb\n").unwrap();
+        std::fs::write(dir.join("crlf.txt"), "foo\r\nfoobar\r\nbar\r\n").unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+
+        let r = run_command("rg -N -x foo f.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        assert_eq!(r.stdout, "foo\n");
+
+        let r_long = run_command("rg -N --line-regexp foo f.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_long.exit_code, 0, "{}", r_long.stderr);
+        assert_eq!(r_long.stdout, "foo\n");
+
+        let r_alt = run_command("rg -N -x 'foo|bar' f.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_alt.stdout, "foo\nbar\n", "{}", r_alt.stderr);
+
+        let r_miss = run_command("rg -N -x nope f.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_miss.exit_code, 1);
+        assert!(r_miss.stdout.is_empty(), "{}", r_miss.stdout);
+
+        let r_fixed = run_command("rg -N -x -F 'a.b' lit.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_fixed.exit_code, 0, "{}", r_fixed.stderr);
+        assert_eq!(r_fixed.stdout, "a.b\n", "-x applies to fixed strings too");
+
+        // CRLF line endings must not defeat whole-line matching in either mode.
+        let r_crlf = run_command("rg -N -x foo crlf.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_crlf.exit_code, 0, "{}", r_crlf.stderr);
+        assert_eq!(r_crlf.stdout, "foo\n", "-x handles CRLF regex lines");
+        let r_crlf_fixed = run_command("rg -N -x -F foo crlf.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_crlf_fixed.exit_code, 0, "{}", r_crlf_fixed.stderr);
+        assert_eq!(r_crlf_fixed.stdout, "foo\n", "-x handles CRLF fixed-string lines");
+        let r_crlf_counts =
+            run_command("rg -N -x --counts -e foo crlf.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_crlf_counts.exit_code, 0, "{}", r_crlf_counts.stderr);
+        assert_eq!(r_crlf_counts.stdout, "foo\t1\n", "-x --counts handles CRLF lines");
+
+        let r_i = run_command("rg -N -x -i FOO f.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_i.stdout, "foo\n", "{}", r_i.stderr);
+
+        let r_v = run_command("rg -N -x -v foo f.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_v.stdout, "foobar\n foo \nbar\n", "{}", r_v.stderr);
+
+        // Per-pattern counts use the same whole-line matcher.
+        let r_counts =
+            run_command("rg -N -x --counts -e foo -e bar f.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_counts.exit_code, 0, "{}", r_counts.stderr);
+        assert_eq!(r_counts.stdout, "foo\t1\nbar\t1\n");
+
+        // Piped stdin search honors -x as well.
+        let r_in = run_command("echo foo | rg -x foo", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_in.exit_code, 0, "{}", r_in.stderr);
+        assert_eq!(r_in.stdout.trim_end(), "foo");
+        let r_in_miss = run_command("echo foobar | rg -x foo", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_in_miss.exit_code, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn fd_max_results_and_filters_survive_in_visit_filtering() {
         let dir = temp_dir("fd_filter");
         for name in ["b.rs", "a.rs", "c.txt"] {
@@ -3259,6 +3417,70 @@ mod tests {
         assert_eq!(r_dir.stdout.trim(), "sub", "{}", r_dir.stdout);
         let r_pat = run_command("fd '^c'", Some(&cwd), None).await.unwrap();
         assert_eq!(r_pat.stdout.trim(), "c.txt", "{}", r_pat.stdout);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn find_size_predicate_rounds_up_to_whole_units() {
+        let dir = temp_dir("find_size");
+        std::fs::write(dir.join("empty.txt"), "").unwrap();
+        std::fs::write(dir.join("one.txt"), "x").unwrap();
+        std::fs::write(dir.join("block.txt"), vec![b'x'; 512]).unwrap();
+        std::fs::write(dir.join("two_k.txt"), vec![b'x'; 2048]).unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+
+        async fn names(cmd: &str, cwd: &str) -> Vec<String> {
+            let r = run_command(cmd, Some(cwd), None).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd}: {}", r.stderr);
+            let mut v: Vec<String> = r.stdout.lines().map(str::to_string).collect();
+            v.sort();
+            v
+        }
+
+        // GNU find rounds up: a 1-byte file is already 1 unit of 1k.
+        assert_eq!(
+            names("find . -type f -size +1k", &cwd).await,
+            vec!["two_k.txt"]
+        );
+        assert_eq!(
+            names("find . -type f -size -1k", &cwd).await,
+            vec!["empty.txt"]
+        );
+        assert_eq!(
+            names("find . -type f -size 1k", &cwd).await,
+            vec!["block.txt", "one.txt"]
+        );
+        // Explicit byte and default 512-byte block units.
+        assert_eq!(
+            names("find . -type f -size 512c", &cwd).await,
+            vec!["block.txt"]
+        );
+        assert_eq!(
+            names("find . -type f -size 1", &cwd).await,
+            vec!["block.txt", "one.txt"]
+        );
+        // Negation applies to the next predicate only.
+        assert_eq!(
+            names("find . -type f ! -size +0c", &cwd).await,
+            vec!["empty.txt"]
+        );
+
+        let bad = run_command("find . -size nope", Some(&cwd), None).await.unwrap();
+        assert_eq!(bad.exit_code, 2, "{}", bad.stderr);
+        assert!(bad.stderr.contains("invalid -size"), "{}", bad.stderr);
+
+        // Under --root the built-in still handles -size (no external fallback).
+        let rooted = crate::shell::run_command_with_root(
+            "find . -type f -size +1k",
+            Some(&cwd),
+            None,
+            Some(&dir),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rooted.exit_code, 0, "{}", rooted.stderr);
+        assert_eq!(rooted.stdout.trim(), "two_k.txt", "{}", rooted.stdout);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
