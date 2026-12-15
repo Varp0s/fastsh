@@ -130,6 +130,8 @@ async fn loop_output_goes_through_pipes_and_redirects() {
             ("for i in 1 2; do echo $i; done && echo ok || echo bad", "1\n2\nok\n", 0),
             ("false || for i in 1; do echo in; done", "in\n", 0),
             ("if true; then echo a; fi | tr a b", "b\n", 0),
+            ("for i in 1; do echo o; echo e >&2; done > o2.txt 2> e2.txt; cat o2.txt e2.txt", "o\ne\n", 0),
+            ("for i in 1 2 3; do echo $i; done | while read x; do echo got $x; done", "got 1\ngot 2\ngot 3\n", 0),
         ],
     )
     .await;

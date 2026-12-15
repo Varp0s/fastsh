@@ -29,7 +29,7 @@ use std::sync::Arc;
 use deno_task_shell::parser::{self, SequentialList};
 use deno_task_shell::{
     execute_with_pipes, EnvChange, ExecuteResult, ShellCommand, ShellCommandContext, ShellOptions,
-    ShellPipeReader, ShellPipeWriter, ShellState,
+    ShellPipeReader, ShellPipeWriter, ShellState, SignalKind,
 };
 use futures::future::LocalBoxFuture;
 use futures::FutureExt;
@@ -458,6 +458,7 @@ struct Runner<'a> {
     io: (ShellPipeReader, ShellPipeWriter, ShellPipeWriter),
     names: Vec<String>,
     cur: ShellState,
+    steps: u32,
 }
 
 enum Step {
@@ -492,6 +493,12 @@ impl Runner<'_> {
             return Err(r);
         }
         tokio::task::yield_now().await;
+        // Every child signal stays registered (as a dead `Weak`) with its parent until the parent
+        // next sends something; a non-abort signal between steps lets it drop them.
+        self.steps = self.steps.wrapping_add(1);
+        if self.steps.is_multiple_of(128) {
+            self.cur.kill_signal().send(SignalKind::Other(0));
+        }
         let mut st = self.cur.with_child_signal();
         let errexit = cond && st.shell_options().contains(ShellOptions::ERREXIT);
         if errexit {
@@ -651,7 +658,7 @@ impl ShellCommand for ForCommand {
             let mut names = prep.names.clone();
             names.push(upper.clone());
             let var_key = OsString::from(upper);
-            let mut rn = Runner { ctx: &ctx, id: guard.0, io: (stdin, stdout, stderr), names, cur };
+            let mut rn = Runner { ctx: &ctx, id: guard.0, io: (stdin, stdout, stderr), names, cur, steps: 0 };
             let mut code = 0;
             for w in &args[2..] {
                 rn.cur.apply_change(&EnvChange::SetShellVar(var_key.clone(), w.clone()));
@@ -696,7 +703,7 @@ impl ShellCommand for WhileCommand {
                 Err(m) => return fail(stdout, stderr, format!("while: {m}"), 2).await,
             };
             let names = merge_names(&[&cond, &body]);
-            let mut rn = Runner { ctx: &ctx, id: guard.0, io: (stdin, stdout, stderr), names, cur };
+            let mut rn = Runner { ctx: &ctx, id: guard.0, io: (stdin, stdout, stderr), names, cur, steps: 0 };
             let mut code = 0;
             loop {
                 let status = match step!(rn, &cond, true) {
@@ -759,7 +766,7 @@ impl ShellCommand for IfCommand {
                 Err(m) => return fail(stdout, stderr, format!("if: {m}"), 2).await,
             };
             let names = merge_names(&preps.iter().map(|p| &**p).collect::<Vec<_>>());
-            let mut rn = Runner { ctx: &ctx, id: guard.0, io: (stdin, stdout, stderr), names, cur };
+            let mut rn = Runner { ctx: &ctx, id: guard.0, io: (stdin, stdout, stderr), names, cur, steps: 0 };
             let mut chosen: Option<&Arc<Prepared>> = None;
             for k in 0..preps.len() / 2 {
                 match step!(rn, &preps[2 * k], true) {
@@ -820,7 +827,7 @@ impl ShellCommand for CaseCommand {
                 Err(m) => return fail(stdout, stderr, format!("case: {m}"), 2).await,
             };
             let names = merge_names(&preps.iter().map(|p| &**p).collect::<Vec<_>>());
-            let mut rn = Runner { ctx: &ctx, id: guard.0, io: (stdin, stdout, stderr), names, cur };
+            let mut rn = Runner { ctx: &ctx, id: guard.0, io: (stdin, stdout, stderr), names, cur, steps: 0 };
             let mut code = 0;
             if let Some(k) = chosen {
                 match step!(rn, &preps[k], false) {
