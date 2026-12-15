@@ -85,3 +85,30 @@ async fn tree_lists_nested_entries_with_depth_hidden_and_fence_rules() {
     assert!(r.stderr.contains("blocked by --root"), "{}", r.stderr);
     let _ = fs::remove_dir_all(d);
 }
+
+#[tokio::test]
+async fn grep_include_exclude_and_exclude_dir_filter_recursive_searches() {
+    let d = tmp("grepglob");
+    fs::create_dir_all(d.join("src/gen")).unwrap();
+    fs::create_dir_all(d.join("vendor")).unwrap();
+    for f in ["src/a.rs", "src/b.txt", "src/gen/g.rs", "src/skip_me.rs", "vendor/v.rs"] {
+        fs::write(d.join(f), "needle\n").unwrap();
+    }
+    let files = |o: &str| {
+        let mut v: Vec<String> = o
+            .lines()
+            .map(|l| l.replace(char::from(92), "/").trim_start_matches("./").to_string())
+            .collect();
+        v.sort();
+        v
+    };
+    let (o, e, c) = run(&d, "grep -rl --include='*.rs' needle .").await;
+    assert_eq!(c, 0, "{e}");
+    assert_eq!(files(&o), ["src/a.rs", "src/gen/g.rs", "src/skip_me.rs", "vendor/v.rs"]);
+    let (o, _, _) = run(&d, "grep -rl --include='*.rs' --exclude='skip_*' --exclude-dir=gen --exclude-dir=vendor needle .").await;
+    assert_eq!(o.lines().count(), 1, "{o}");
+    assert!(o.contains("a.rs"), "{o}");
+    let (o, _, _) = run(&d, "grep -rl --exclude-dir vendor needle src").await;
+    assert!(!o.contains("vendor") && o.contains("b.txt"), "{o}");
+    let _ = fs::remove_dir_all(d);
+}

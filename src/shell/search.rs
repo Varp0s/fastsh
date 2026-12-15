@@ -940,6 +940,9 @@ pub(super) const GREP_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("extended_regexp", Some('E'), Some("extended-regexp")),
     FlagSpec::flag("no_heading", None, Some("no-heading")),
     FlagSpec::opt_str("color", None, Some("color")),
+    FlagSpec::str("include", None, Some("include")),
+    FlagSpec::str("exclude", None, Some("exclude")),
+    FlagSpec::str("exclude_dir", None, Some("exclude-dir")),
     FlagSpec::str("glob", Some('g'), Some("glob")),
     FlagSpec::str("type", Some('t'), Some("type")),
     FlagSpec::str("type_not", Some('T'), Some("type-not")),
@@ -1557,7 +1560,14 @@ pub(super) fn run_search_sync(
             _ => {}
         }
     }
-    let globs: Vec<String> = parsed.strs("glob").into_iter().map(str::to_string).collect();
+    let mut globs: Vec<String> = parsed.strs("glob").into_iter().map(str::to_string).collect();
+    if !is_rg {
+        // GNU grep filters map onto override globs: `--include=G` whitelists, `--exclude=G` and
+        // `--exclude-dir=D` (directory-only) negate; excludes come last so they win.
+        globs.extend(parsed.strs("include").into_iter().map(str::to_string));
+        globs.extend(parsed.strs("exclude").into_iter().map(|g| format!("!{g}")));
+        globs.extend(parsed.strs("exclude_dir").into_iter().map(|d| format!("!{}/", d.trim_end_matches(['/', '\\']))));
+    }
     let types = if parsed.has("type_add") {
         // Use ripgrep's type matcher for custom definitions, without changing
         // the extension shorthand or cost of ordinary searches.
