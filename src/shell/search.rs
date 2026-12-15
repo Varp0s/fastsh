@@ -870,6 +870,7 @@ pub(super) const RG_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("files_with_matches", Some('l'), Some("files-with-matches")),
     FlagSpec::flag("count", Some('c'), Some("count")),
     FlagSpec::flag("counts", None, Some("counts")),
+    FlagSpec::usize_range("max_columns", Some('M'), Some("max-columns"), 0, usize::MAX),
     FlagSpec::flag("files", None, Some("files")),
     FlagSpec::flag("quiet", Some('q'), Some("quiet")),
     FlagSpec::flag("only_matching", Some('o'), Some("only-matching")),
@@ -1015,6 +1016,7 @@ struct SearchSink<'a> {
     count_only: bool,
     files_with_matches: bool,
     line_nums: bool,
+    max_columns: usize,
     out: &'a mut String,
     count: u64,
     found_any: Option<&'a AtomicBool>,
@@ -1027,6 +1029,19 @@ fn trim_crlf_bytes(mut s: &[u8]) -> &[u8] {
         s = &s[..s.len() - 1];
     }
     s
+}
+
+// Like rg, measure the original line including its terminator, or just
+// the matched bytes under -o. Prefixes do not consume the column budget.
+fn render_search_text(bytes: &[u8], limit: usize, context: bool) -> std::borrow::Cow<'_, str> {
+    if limit != 0 && bytes.len() > limit {
+        return if context {
+            "[Omitted long context line]".into()
+        } else {
+            "[Omitted long matching line]".into()
+        };
+    }
+    String::from_utf8_lossy(trim_crlf_bytes(bytes))
 }
 
 impl Sink for SearchSink<'_> {
@@ -1054,7 +1069,7 @@ impl Sink for SearchSink<'_> {
         let lnum = mat.line_number().unwrap_or(0);
         if self.only_matching && !self.invert_match {
             let _ = self.matcher.find_iter(line_bytes, |m| {
-                let snip = String::from_utf8_lossy(&line_bytes[m.start()..m.end()]);
+                let snip = render_search_text(&line_bytes[m.start()..m.end()], self.max_columns, false);
                 let _ = match (self.prefix_name, self.line_nums) {
                     (Some(p), true) => writeln!(self.out, "{p}:{lnum}:{snip}"),
                     (Some(p), false) => writeln!(self.out, "{p}:{snip}"),
@@ -1064,7 +1079,7 @@ impl Sink for SearchSink<'_> {
                 true
             });
         } else {
-            let text = String::from_utf8_lossy(line_bytes);
+            let text = render_search_text(mat.bytes(), self.max_columns, false);
             let _ = match (self.prefix_name, self.line_nums) {
                 (Some(p), true) => writeln!(self.out, "{p}:{lnum}:{text}"),
                 (Some(p), false) => writeln!(self.out, "{p}:{text}"),
@@ -1086,8 +1101,7 @@ impl Sink for SearchSink<'_> {
         if !matches!(ctx.kind(), SinkContextKind::Before | SinkContextKind::After) {
             return Ok(true);
         }
-        let line_bytes = trim_crlf_bytes(ctx.bytes());
-        let text = String::from_utf8_lossy(line_bytes);
+        let text = render_search_text(ctx.bytes(), self.max_columns, true);
         let lnum = ctx.line_number().unwrap_or(0);
         let _ = match (self.prefix_name, self.line_nums) {
             (Some(p), true) => writeln!(self.out, "{p}-{lnum}-{text}"),
@@ -1131,6 +1145,7 @@ fn search_slice_matches(
     count_only: bool,
     files_with_matches: bool,
     line_nums: bool,
+    max_columns: usize,
     prefix_name: Option<&str>,
 ) -> Result<(u64, String, Option<u64>), String> {
     let mut out = String::new();
@@ -1143,6 +1158,7 @@ fn search_slice_matches(
         count_only,
         files_with_matches,
         line_nums,
+        max_columns,
         out: &mut out,
         count: 0,
         found_any: None,
@@ -1341,6 +1357,7 @@ fn search_one_file(
     files_with_matches: bool,
     show_prefix: bool,
     line_nums: bool,
+    max_columns: usize,
     text_mode: bool,
     encoding_mode: EncodingMode,
     fallback_enc: Option<&'static encoding_rs::Encoding>,
@@ -1365,6 +1382,7 @@ fn search_one_file(
         count_only,
         files_with_matches,
         line_nums,
+        max_columns,
         out: &mut file_out,
         count: 0,
         found_any: Some(found_any),
@@ -1507,6 +1525,7 @@ pub(super) fn run_search_sync(
         _ => None,
     };
     let max_count = parsed.last_u64("max_count");
+    let max_columns = parsed.last_usize("max_columns").unwrap_or(0);
     let max_depth = parsed.last_usize("max_depth");
     let mut before_ctx: usize = 0;
     let mut after_ctx: usize = 0;
@@ -1696,6 +1715,7 @@ pub(super) fn run_search_sync(
             count_only,
             files_with_matches,
             line_nums,
+            max_columns,
             None,
         )
         .map_err(|e| (2, format!("{cmd_name}: {e}")))?;
@@ -1833,6 +1853,7 @@ pub(super) fn run_search_sync(
                 files_with_matches,
                 show_prefix,
                 line_nums,
+                max_columns,
                 text_mode,
                 encoding_mode,
                 fallback_enc,
@@ -2042,6 +2063,7 @@ pub(super) fn search_cached_tree(
                             files_with_matches,
                             show_prefix,
                             line_nums,
+                            0,
                             text_mode,
                             encoding_mode,
                             fallback_enc,
@@ -3053,6 +3075,25 @@ mod tests {
         for (bre, ere) in cases {
             assert_eq!(basic_regex_to_rust(bre), ere, "BRE {bre:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn rg_max_columns_limits_rendering_without_changing_matches() {
+        let dir = temp_dir("max_columns");
+        std::fs::write(dir.join("a"), "before\nhit hit\nhit").unwrap();
+        let cwd = dir.to_string_lossy();
+        for (cmd, expected) in [
+            ("rg -M3 -B1 hit a", "1-[Omitted long context line]\n2:[Omitted long matching line]\n3:hit"),
+            ("rg --max-columns=3 -No hit a", "hit\nhit\nhit"),
+            ("rg -M1 -c hit a", "2"),
+            ("rg -M0 -N hit a", "hit hit\nhit"),
+            ("echo éé | rg --max-columns 3 é", "[Omitted long matching line]"),
+        ] {
+            let r = crate::shell::run_command_with_root(cmd, Some(&cwd), None, Some(&dir)).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd}: {}", r.stderr);
+            assert_eq!(r.stdout.trim(), expected, "{cmd}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
