@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use super::run_command;
+use super::{run_command, run_command_with_root};
 
 fn tmp(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("fastsh_habit_{tag}_{}", std::process::id()));
@@ -58,5 +58,30 @@ async fn timeout_runs_commands_and_returns_124_on_expiry() {
     assert!(o.contains("after"), "{o}");
     let (_, e, c) = run(&d, "timeout abc echo hi").await;
     assert_eq!(c, 125, "{e}");
+    let _ = fs::remove_dir_all(d);
+}
+
+#[tokio::test]
+async fn tree_lists_nested_entries_with_depth_hidden_and_fence_rules() {
+    let d = tmp("tree");
+    fs::create_dir_all(d.join("proj/src/deep")).unwrap();
+    fs::create_dir_all(d.join("proj/.hid")).unwrap();
+    fs::write(d.join("proj/a.txt"), "x").unwrap();
+    fs::write(d.join("proj/src/m.rs"), "x").unwrap();
+    fs::write(d.join("proj/src/deep/z.rs"), "x").unwrap();
+    fs::write(d.join("proj/.dot"), "x").unwrap();
+    let want = "proj\n├── a.txt\n└── src\n    ├── deep\n    │   └── z.rs\n    └── m.rs\n\n2 directories, 3 files\n";
+    let (o, e, c) = run(&d, "tree proj").await;
+    assert_eq!((o.as_str(), c), (want, 0), "{e}");
+    let (o, _, _) = run(&d, "tree -L 1 proj").await;
+    assert_eq!(o, "proj\n├── a.txt\n└── src\n\n1 directory, 1 file\n");
+    let (o, _, _) = run(&d, "tree -a -L 1 proj").await;
+    assert!(o.contains(".dot") && o.contains(".hid"), "{o}");
+    let (o, _, _) = run(&d, "tree -d proj").await;
+    assert_eq!(o, "proj\n└── src\n    └── deep\n\n2 directories\n");
+    let root = d.join("proj");
+    let r = run_command_with_root("tree ..", Some(&root.to_string_lossy()), Some(5_000), Some(&root)).await.unwrap();
+    assert_ne!(r.exit_code, 0);
+    assert!(r.stderr.contains("blocked by --root"), "{}", r.stderr);
     let _ = fs::remove_dir_all(d);
 }

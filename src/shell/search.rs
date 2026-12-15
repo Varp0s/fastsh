@@ -2714,6 +2714,139 @@ pub(super) fn run_fd_sync(
     Ok((0, out))
 }
 
+pub(super) const TREE_FLAGS: &[FlagSpec] = &[
+    FlagSpec::usize_range("level", Some('L'), Some("level"), 1, usize::MAX),
+    FlagSpec::flag("all", Some('a'), Some("all")),
+    FlagSpec::flag("dirs_only", Some('d'), Some("dirs-only")),
+];
+
+pub(super) struct TreeCommand {
+    pub ctx: ExecCtx,
+}
+
+impl ShellCommand for TreeCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        let ctx = self.ctx.clone();
+        async move {
+            let args = arg_strings(&context.args);
+            let cwd = context.state.cwd().clone();
+            let mut stdout = context.stdout;
+            let mut stderr = context.stderr;
+            let code = tokio::task::spawn_blocking(move || match run_tree_sync(&args, &cwd, &ctx) {
+                Ok((code, out)) => {
+                    if !out.is_empty() {
+                        let _ = stdout.write_all(out.as_bytes());
+                    }
+                    code
+                }
+                Err(e) => {
+                    let _ = stderr.write_line(&format!("tree: {e}"));
+                    if e.starts_with("[blocked by --root") { 1 } else { 2 }
+                }
+            })
+            .await
+            .unwrap_or(2);
+            ExecuteResult::from_exit_code(code)
+        }
+        .boxed_local()
+    }
+}
+
+#[derive(Default)]
+struct TreeNode {
+    is_dir: bool,
+    kids: std::collections::BTreeMap<(String, String), TreeNode>,
+}
+
+fn render_tree(node: &TreeNode, prefix: &str, out: &mut String, counts: &mut (usize, usize)) {
+    let last = node.kids.len().saturating_sub(1);
+    for (idx, ((_, name), kid)) in node.kids.iter().enumerate() {
+        let (branch, pad) = if idx == last { ("└── ", "    ") } else { ("├── ", "│   ") };
+        let _ = writeln!(out, "{prefix}{branch}{name}");
+        if kid.is_dir {
+            counts.0 += 1;
+        } else {
+            counts.1 += 1;
+        }
+        render_tree(kid, &format!("{prefix}{pad}"), out, counts);
+    }
+}
+
+/// `tree [-L N] [-a] [-d] [DIR...]`. Shortcut: the listing comes from `run_fd_sync` (same walk,
+/// ignore rules and `--root` fence as `fd`), so there is no tree-specific traversal to audit.
+pub(super) fn run_tree_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, String), String> {
+    let parsed = PosixArgParser::parse("tree", TREE_FLAGS, args, ParseOptions::default())
+        .map_err(|e| e.strip_prefix("tree: ").unwrap_or(&e).to_string())?;
+    let level = parsed.last_usize("level");
+    let (all, dirs_only) = (parsed.has("all"), parsed.has("dirs_only"));
+    let mut targets = parsed.into_positionals();
+    if targets.is_empty() {
+        targets.push(".".to_string());
+    }
+    let mut out = String::new();
+    let mut total = (0usize, 0usize);
+    for t in &targets {
+        let root = ctx.resolve_path(cwd, t, PathAccess::Read)?;
+        if !root.is_dir() {
+            let _ = writeln!(out, "{t} [error opening dir]");
+            continue;
+        }
+        let canon = canonicalize_clean(&root).unwrap_or(root);
+        let mut fd_args: Vec<String> = vec!["--absolute-path".into()];
+        if all {
+            fd_args.push("-H".into());
+        }
+        if let Some(l) = level {
+            fd_args.extend(["-d".into(), l.to_string()]);
+        }
+        if dirs_only {
+            fd_args.extend(["-t".into(), "d".into()]);
+        }
+        fd_args.push(canon.to_string_lossy().into_owned());
+        let (code, listing) = run_fd_sync(&fd_args, cwd, ctx)?;
+        if code != 0 {
+            return Ok((code, out));
+        }
+        let prefix = canon.to_string_lossy().replace('\\', "/");
+        let prefix = prefix.trim_end_matches('/');
+        let mut top = TreeNode::default();
+        for line in listing.lines() {
+            if !line.get(..prefix.len()).is_some_and(|h| h.eq_ignore_ascii_case(prefix)) {
+                continue;
+            }
+            let rel = line[prefix.len()..].trim_matches('/');
+            if rel.is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = rel.split('/').collect();
+            let mut node = &mut top;
+            for (i, part) in parts.iter().enumerate() {
+                node = node.kids.entry((part.to_lowercase(), (*part).to_string())).or_default();
+                if i + 1 < parts.len() {
+                    node.is_dir = true;
+                } else if !node.is_dir {
+                    node.is_dir = fs::symlink_metadata(line).is_ok_and(|m| m.is_dir());
+                }
+            }
+        }
+        let _ = writeln!(out, "{t}");
+        let mut counts = (0usize, 0usize);
+        render_tree(&top, "", &mut out, &mut counts);
+        total.0 += counts.0;
+        total.1 += counts.1;
+    }
+    let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let _ = if dirs_only {
+        writeln!(out, "
+{}", plural(total.0, "directory", "directories"))
+    } else {
+        writeln!(out, "
+{}, {}", plural(total.0, "directory", "directories"), plural(total.1, "file", "files"))
+    };
+    Ok((0, out))
+}
+
 pub(super) struct FindCommand {
     pub ctx: ExecCtx,
 }

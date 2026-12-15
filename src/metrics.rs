@@ -1545,6 +1545,7 @@ fn is_in_process_builtin_op(verb: &str) -> bool {
             | "time"
             | "timeout"
             | "touch"
+            | "tree"
             | "tr"
             | "true"
             | "uniq"

@@ -61,7 +61,7 @@ use super::preprocess::{
     PARAM_EXEC_INTERNAL, WORD_EXEC_INTERNAL, WORD_SETVAR_INTERNAL,
 };
 use super::search::{
-    run_fd_sync, run_find_sync, run_search_sync, FdCommand, FindCommand, SearchCommand,
+    run_fd_sync, run_find_sync, run_search_sync, run_tree_sync, FdCommand, FindCommand, SearchCommand, TreeCommand,
 };
 use super::text_ops::{
     run_diff_sync, run_sed_sync, run_sort_sync, run_uniq_sync, DiffCommand, SedCommand,
@@ -388,6 +388,25 @@ fn d_fd(
             if e.starts_with("[blocked by --root") { 1 } else { 2 },
             String::new(),
             format!("fd: {e}\n"),
+        ),
+    }
+}
+
+fn d_tree(
+    _n: &str,
+    args: &[String],
+    cwd: &Path,
+    _env: &HashMap<OsString, OsString>,
+    ctx: &ExecCtx,
+    _stdin: Option<ShellPipeReader>,
+) -> (i32, String, String) {
+    match run_tree_sync(args, cwd, ctx) {
+        Ok((code, out)) => (code, out, String::new()),
+        Err(e) => (
+            if e.starts_with("[blocked by --root") { 1 } else { 2 },
+            String::new(),
+            format!("tree: {e}
+"),
         ),
     }
 }
@@ -964,6 +983,7 @@ static BUILTIN_REGISTRY: &[BuiltinSpec] = &[
     BuiltinSpec::full("rg", Some(|c, _, _| Some(Rc::new(SearchCommand { is_rg: true, ctx: c.clone() }))), d_search, DirectTier::Fast, false, false),
     BuiltinSpec::full("grep", Some(|c, _, _| Some(Rc::new(SearchCommand { is_rg: false, ctx: c.clone() }))), d_search, DirectTier::Fast, false, false),
     BuiltinSpec::full("fd", Some(|c, _, _| Some(Rc::new(FdCommand { ctx: c.clone() }))), d_fd, DirectTier::Fast, false, false),
+    BuiltinSpec::full("tree", Some(|c, _, _| Some(Rc::new(TreeCommand { ctx: c.clone() }))), d_tree, DirectTier::Fast, false, false),
     BuiltinSpec::full("find", Some(|c, _, _| Some(Rc::new(FindCommand { ctx: c.clone() }))), d_find, DirectTier::None, false, false),
     BuiltinSpec::full("ls", Some(|c, _, _| Some(Rc::new(LsCommand { ctx: c.clone() }))), d_ls, DirectTier::Fast, false, false),
     BuiltinSpec::full("cat", Some(|c, _, _| Some(Rc::new(CatCommand { ctx: c.clone() }))), d_cat, DirectTier::Fast, false, false),
