@@ -112,3 +112,20 @@ async fn grep_include_exclude_and_exclude_dir_filter_recursive_searches() {
     assert!(!o.contains("vendor") && o.contains("b.txt"), "{o}");
     let _ = fs::remove_dir_all(d);
 }
+
+#[tokio::test]
+async fn perl_regexp_flag_accepts_plain_patterns_and_rejects_pcre_only_features() {
+    let d = tmp("perl");
+    fs::write(d.join("f.txt"), "abc 123\nfoo7\nxyz\n").unwrap();
+    for cmd in [r"grep -P '\d+' f.txt", r"rg -P '\bfoo\d' f.txt"] {
+        let (o, e, c) = run(&d, cmd).await;
+        assert_eq!(c, 0, "{cmd}: {e}");
+        assert!(o.contains("123") || o.contains("foo7"), "{o}");
+    }
+    for cmd in [r"grep -oP '\w+(?= )' f.txt", r"rg -P '(a)\1' f.txt", r"grep -P '(?<=abc )\d' f.txt"] {
+        let (_, e, c) = run(&d, cmd).await;
+        assert_eq!(c, 2, "{cmd}");
+        assert!(e.contains("PCRE lookaround and backreferences are not supported"), "{e}");
+    }
+    let _ = fs::remove_dir_all(d);
+}

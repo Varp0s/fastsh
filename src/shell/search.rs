@@ -899,6 +899,7 @@ pub(super) const RG_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("recursive", Some('r'), Some("recursive")),
     FlagSpec::flag("recursive", Some('R'), None),
     FlagSpec::flag("extended_regexp", None, Some("extended-regexp")),
+    FlagSpec::flag("perl_regexp", Some('P'), Some("perl-regexp")),
     FlagSpec::flag("no_heading", None, Some("no-heading")),
     FlagSpec::opt_str("color", None, Some("color")),
     FlagSpec::str("glob", Some('g'), Some("glob")),
@@ -938,6 +939,7 @@ pub(super) const GREP_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("recursive", Some('r'), Some("recursive")),
     FlagSpec::flag("recursive", Some('R'), None),
     FlagSpec::flag("extended_regexp", Some('E'), Some("extended-regexp")),
+    FlagSpec::flag("perl_regexp", Some('P'), Some("perl-regexp")),
     FlagSpec::flag("no_heading", None, Some("no-heading")),
     FlagSpec::opt_str("color", None, Some("color")),
     FlagSpec::str("include", None, Some("include")),
@@ -1484,6 +1486,18 @@ fn search_one_file(
     Ok(None)
 }
 
+/// `-P` is accepted when the pattern compiles under the Rust regex engine (`\d`, `\w`, ``, lazy
+/// quantifiers, named groups); lookaround and backreferences are not available without PCRE.
+fn invalid_pattern_msg(cmd_name: &str, perl: bool, err: &str) -> String {
+    if perl && (err.contains("look-around") || err.contains("backreference")) {
+        format!(
+            "{cmd_name}: -P: PCRE lookaround and backreferences are not supported (use a plain regex, or pipe through awk/sed)"
+        )
+    } else {
+        format!("{cmd_name}: invalid pattern: {err}")
+    }
+}
+
 pub(super) fn run_search_sync(
     is_rg: bool,
     args: &[String],
@@ -1507,7 +1521,8 @@ pub(super) fn run_search_sync(
     let fixed_strings = parsed.has("fixed_strings");
     // GNU `grep` defaults to POSIX basic regex syntax (`-G`); `-E`, `-F`,
     // and `rg` keep extended / literal syntax untouched.
-    let basic_regexp = !is_rg && !fixed_strings && !parsed.has("extended_regexp");
+    let basic_regexp = !is_rg && !fixed_strings && !parsed.has("extended_regexp") && !parsed.has("perl_regexp");
+    let perl_regexp = parsed.has("perl_regexp");
     let word_regexp = parsed.has("word_regexp");
     let line_regexp = parsed.has("line_regexp");
     let invert_match = parsed.has("invert_match");
@@ -1705,7 +1720,7 @@ pub(super) fn run_search_sync(
     }
     let matcher = builder
         .build_many(matcher_patterns)
-        .map_err(|e| (2, format!("{cmd_name}: invalid pattern: {e}")))?;
+        .map_err(|e| (2, invalid_pattern_msg(cmd_name, perl_regexp, &e.to_string())))?;
 
     let explicit_grep_enc = match encoding_mode {
         EncodingMode::Explicit(enc) => to_grep_encoding(enc),
