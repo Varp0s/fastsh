@@ -37,6 +37,10 @@ use crate::runner_win;
 use crate::web;
 use crate::workspace_cache;
 
+use super::rewrite_ctl::END_CMD;
+use super::control::{
+    BreakCommand, CtlEndCommand, ForCommand, IfCommand, ReadCommand, WhileCommand,
+};
 use super::fence::{
     blocked_root_err, canonicalize_clean, check_path_within_clean_root,
     check_path_within_root_access, is_null_device, is_reparse_or_symlink, normalize_windows_path,
@@ -1102,6 +1106,13 @@ static BUILTIN_REGISTRY: &[BuiltinSpec] = &[
         true,
     ),
     BuiltinSpec::deno_only("exit", None, false, true),
+    BuiltinSpec::deno_only("__fastsh_for", Some(|c, i, _| Some(Rc::new(ForCommand { ctx: c.clone(), bodies: Rc::new(i.ctl_bodies.clone()) }))), false, true),
+    BuiltinSpec::deno_only("__fastsh_while", Some(|c, i, _| Some(Rc::new(WhileCommand { ctx: c.clone(), bodies: Rc::new(i.ctl_bodies.clone()), until: false }))), false, true),
+    BuiltinSpec::deno_only("__fastsh_until", Some(|c, i, _| Some(Rc::new(WhileCommand { ctx: c.clone(), bodies: Rc::new(i.ctl_bodies.clone()), until: true }))), false, true),
+    BuiltinSpec::deno_only("__fastsh_if", Some(|c, i, _| Some(Rc::new(IfCommand { ctx: c.clone(), bodies: Rc::new(i.ctl_bodies.clone()) }))), false, true),
+    BuiltinSpec::deno_only("break", Some(|c, _, _| Some(Rc::new(BreakCommand { ctx: c.clone(), cont: false }))), false, true),
+    BuiltinSpec::deno_only("continue", Some(|c, _, _| Some(Rc::new(BreakCommand { ctx: c.clone(), cont: true }))), false, true),
+    BuiltinSpec::deno_only("read", Some(|c, _, _| Some(Rc::new(ReadCommand { ctx: c.clone() }))), false, true),
     BuiltinSpec::deno_only("set", None, false, true),
     BuiltinSpec::deno_only("shopt", None, false, true),
     BuiltinSpec::full("sleep", None, d_sleep, DirectTier::None, true, true),
@@ -3124,6 +3135,9 @@ fn build_custom_commands(
             }
         }
     }
+    if !info.ctl_bodies.is_empty() {
+        map.insert(END_CMD.to_string(), Rc::new(CtlEndCommand));
+    }
     map.insert(
         DYN_EXEC_INTERNAL.to_string(),
         Rc::new(DynExecCommand {
@@ -3419,7 +3433,7 @@ impl ShellCommand for FgExitCommand {
     }
 }
 
-fn sequential_list_has_async(list: &SequentialList) -> bool {
+pub(super) fn sequential_list_has_async(list: &SequentialList) -> bool {
     list.items
         .iter()
         .any(|item| item.is_async || sequence_has_async(&item.sequence))
@@ -4498,11 +4512,12 @@ impl ShellCommand for ExternalWinCommand {
 // Command Execution & Dispatch
 // ============================================================================
 
-fn format_shell_parse_error(err: impl std::fmt::Display) -> String {
+pub(super) fn format_shell_parse_error(err: impl std::fmt::Display) -> String {
     let raw = err.to_string();
     if raw.contains("Unsupported reserved word") {
         format!(
-            "shell parse error: {raw}\nHint: fastsh uses a subset POSIX parser (no `if`/`for`/`while`/`until`/`case` or shell functions); fan out multi-target checks with `run_batch` (`cmds`) or fall back to the native shell."
+            "shell parse error: {raw}\n{}",
+            super::rewrite_ctl::CTL_HINT
         )
     } else {
         format!("shell parse error: {raw}")
@@ -4675,11 +4690,8 @@ fn is_reserved_shell_command(lower: &str) -> bool {
             | "command"
             | "builtin"
             | "type"
-            | "read"
             | "shift"
             | "return"
-            | "break"
-            | "continue"
             | "local"
             | "declare"
             | "readonly"
@@ -5317,7 +5329,8 @@ pub(super) async fn run_command_with_root_env_and_files_cancel_opts(
     }
 
     let hd_rewritten = super::rewrite::rewrite_heredocs(cmd).map_err(anyhow::Error::msg)?;
-    let sugar = super::rewrite::rewrite_brace_groups(&hd_rewritten).map_err(anyhow::Error::msg)?;
+    let ctl_rewritten = super::rewrite_ctl::rewrite_control_flow(&hd_rewritten).map_err(anyhow::Error::msg)?;
+    let sugar = super::rewrite::rewrite_brace_groups(&ctl_rewritten).map_err(anyhow::Error::msg)?;
     let cmd: &str = &sugar;
     validate_shell_complexity(cmd).map_err(anyhow::Error::msg)?;
     let normalized_cmd = preprocess_command_cow(cmd);
