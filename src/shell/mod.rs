@@ -87,6 +87,7 @@ pub(crate) struct ExecMeta {
 
 #[derive(Debug, Default)]
 pub struct ExecStats {
+    pub(crate) display_pipe: parking_lot::Mutex<Option<std::io::PipeWriter>>,
     pub used_builtin: AtomicBool,
     pub used_external: AtomicBool,
     pub reaped_helpers: AtomicUsize,

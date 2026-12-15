@@ -5436,6 +5436,13 @@ pub(super) async fn run_command_with_root_env_and_files_cancel_opts(
                 };
                 let (stdout_r, stdout_w) = pipe();
                 let (stderr_r, stderr_w) = pipe();
+                // A pipeline stage and the final capture both use OsPipe. Keep a
+                // duplicate only for commands that may need rg's display default.
+                if ast_info.has_dynamic_command || ast_info.used_builtins.contains("rg") {
+                    if let ShellPipeWriter::OsPipe(writer) = &stdout_w {
+                        *stats_for_thread.display_pipe.lock() = Some(writer.try_clone()?);
+                    }
+                }
 
                 let stdout_handle =
                     pipe_to_capped_vec_handle(stdout_r, runner_win::MAX_PIPE_CAPTURE_BYTES);
@@ -5543,6 +5550,8 @@ pub(super) async fn run_command_with_root_env_and_files_cancel_opts(
                 } else {
                     exec_fut.await
                 };
+                // Release the duplicate before waiting for EOF on the capture.
+                stats_for_thread.display_pipe.lock().take();
                 if let Some(bt) = bg_grace_task {
                     bt.abort();
                 }

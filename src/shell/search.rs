@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use aho_corasick::AhoCorasick;
-use deno_task_shell::{ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader};
+use deno_task_shell::{ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader, ShellPipeWriter};
 use futures::future::LocalBoxFuture;
 use futures::FutureExt;
 use grep_matcher::{Matcher, NoError};
@@ -947,7 +947,12 @@ impl ShellCommand for SearchCommand {
         let is_rg = self.is_rg;
         let ctx = self.ctx.clone();
         async move {
-            let args = arg_strings(&context.args);
+            let mut args = arg_strings(&context.args);
+            if is_rg && !writes_to_display(&context.stdout, &ctx) {
+                // A later explicit -n or -N still wins. External fallback has
+                // already been selected before entering this builtin.
+                args.insert(0, "--no-line-number".into());
+            }
             let cwd = context.state.cwd().clone();
             let env = context.state.env_vars().clone();
             let mut stdout = context.stdout;
@@ -986,6 +991,19 @@ impl ShellCommand for SearchCommand {
         }
         .boxed_local()
     }
+}
+
+fn writes_to_display(stdout: &ShellPipeWriter, ctx: &ExecCtx) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::CompareObjectHandles;
+
+    let ShellPipeWriter::OsPipe(writer) = stdout else {
+        return matches!(stdout, ShellPipeWriter::Stdout);
+    };
+    ctx.stats.display_pipe.lock().as_ref().is_some_and(|display| {
+        // SAFETY: both pipe handles remain borrowed throughout the comparison.
+        unsafe { CompareObjectHandles(writer.as_raw_handle(), display.as_raw_handle()) != 0 }
+    })
 }
 
 struct SearchSink<'a> {
@@ -3072,6 +3090,30 @@ mod tests {
             assert_eq!(result.exit_code, 0, "{command}: {}", result.stderr);
             assert_eq!(result.stdout.trim_end(), expected, "{command}");
         }
+    }
+
+    #[tokio::test]
+    async fn rg_line_numbers_default_only_to_display_output() {
+        let dir = temp_dir("rg_display");
+        std::fs::write(dir.join("a"), "match\nmatch\n").unwrap();
+        let cwd = dir.to_string_lossy();
+        for (cmd, expected) in [
+            ("rg match a", "1:match\n2:match"),
+            ("rg -N match a", "match\nmatch"),
+            ("rg -n match a | cat", "1:match\n2:match"),
+            ("rg -o --no-filename match a | sort | uniq -c", "2 match"),
+            ("rg match a > out && cat out", "match\nmatch"),
+            ("rg match a > out 2> err && cat out", "match\nmatch"),
+            ("rg match a 2> err", "1:match\n2:match"),
+            ("echo $(rg match a)", "match match"),
+            ("echo \"$(rg match a)\"", "match\nmatch"),
+            ("grep match a", "match\nmatch"),
+        ] {
+            let result = run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(result.exit_code, 0, "{cmd}: {}", result.stderr);
+            assert_eq!(result.stdout.trim(), expected, "{cmd}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
