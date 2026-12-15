@@ -1469,12 +1469,24 @@ pub(crate) fn run_du_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             continue;
         }
 
-        let mut totals: HashMap<PathBuf, u64> = HashMap::new();
-        totals.insert(root.clone(), 0);
-        for entry in WalkBuilder::new(&root).standard_filters(false).threads(4).build().flatten() {
+        let summary_only = summarize || max_depth == Some(0);
+        let mut total = 0u64;
+        let mut rows = Vec::new();
+        // The serial walk is depth first. Track only directories that will be
+        // printed, recording the running byte count on entry and exit.
+        let mut open = Vec::new();
+        for entry in WalkBuilder::new(&root).standard_filters(false).build() {
             if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                 return (124, String::new(), String::new());
             }
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    err.push_str(&format!("du: {e}\n"));
+                    code = 1;
+                    continue;
+                }
+            };
             if ctx.root.is_some()
                 && entry.path_is_symlink()
                 && ctx
@@ -1483,45 +1495,46 @@ pub(crate) fn run_du_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             {
                 continue;
             }
-            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                totals.entry(normalize_drive_upper_path(entry.path())).or_insert(0);
-            } else if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
-                let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                let mut cur = entry.path().parent();
-                while let Some(dir) = cur {
-                    let dir_norm = normalize_drive_upper_path(dir);
-                    *totals.entry(dir_norm.clone()).or_insert(0) += sz;
-                    if dir_norm == root {
-                        break;
+            if !summary_only {
+                while open.len() > entry.depth() {
+                    let (dir, start) = open.pop().unwrap();
+                    rows.push((dir, total - start));
+                }
+                if entry.file_type().is_some_and(|t| t.is_dir())
+                    && max_depth.is_none_or(|limit| entry.depth() <= limit)
+                {
+                    open.push((entry.path().to_owned(), total));
+                }
+            }
+            if entry.file_type().is_some_and(|t| t.is_file()) {
+                match entry.metadata() {
+                    Ok(m) => total += m.len(),
+                    Err(e) => {
+                        err.push_str(&format!("du: {e}\n"));
+                        code = 1;
                     }
-                    cur = dir.parent();
                 }
             }
         }
-        if summarize {
-            let tot = totals.get(&root).copied().unwrap_or(0);
-            let disp = if human {
-                crate::web::format_bytes(tot as usize)
-            } else {
-                format!("{}", tot.div_ceil(1024))
-            };
-            out.push_str(&format!("{disp}\t{p_disp}\n"));
+        if summary_only {
+            rows.push((root, total));
         } else {
-            let mut rows: Vec<(PathBuf, u64)> = totals.into_iter().collect();
+            rows.extend(open.into_iter().map(|(dir, start)| (dir, total - start)));
             rows.sort_by(|a, b| a.0.cmp(&b.0));
-            for (dir, sz) in rows {
-                let depth = dir.strip_prefix(&root).map(|r| r.components().count()).unwrap_or(0);
-                if max_depth.map(|m| depth <= m).unwrap_or(true) {
-                    let disp = if human {
-                        crate::web::format_bytes(sz as usize)
-                    } else {
-                        format!("{}", sz.div_ceil(1024))
-                    };
-                    let rel = normalize_drive_upper_str(&format_path_display(cwd, &dir));
-                    let label = if rel.is_empty() { "." } else { &rel };
-                    out.push_str(&format!("{disp}\t{label}\n"));
-                }
-            }
+        }
+        for (dir, sz) in rows {
+            let disp = if human {
+                crate::web::format_bytes(sz as usize)
+            } else {
+                format!("{}", sz.div_ceil(1024))
+            };
+            let label = if summarize {
+                p_disp.clone()
+            } else {
+                normalize_drive_upper_str(&format_path_display(cwd, &dir))
+            };
+            let label = if label.is_empty() { "." } else { &label };
+            out.push_str(&format!("{disp}\t{label}\n"));
         }
     }
     (code, out, err)
@@ -3014,6 +3027,123 @@ pub(crate) fn run_time_sync(
     full_err.push_str(&timing);
     pipe_bytes(stdout, stderr, o.as_bytes(), full_err.as_bytes());
     code
+}
+
+pub struct TimeoutCommand {
+    pub(crate) ctx: ExecCtx,
+}
+
+impl ShellCommand for TimeoutCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        let ctx = self.ctx.clone();
+        async move {
+            let args = arg_strings(&context.args);
+            let cwd = context.state.cwd().clone();
+            let env_map = context.state.env_vars().clone();
+            let stdin_opt = if stdin_is_connected(&context.stdin) {
+                Some(context.stdin)
+            } else {
+                None
+            };
+            let mut stdout = context.stdout;
+            let mut stderr = context.stderr;
+            let code = tokio::task::spawn_blocking(move || {
+                run_timeout_sync(&args, &cwd, &env_map, &ctx, stdin_opt, &mut stdout, &mut stderr)
+            })
+            .await
+            .unwrap_or(1);
+            ExecuteResult::from_exit_code(code)
+        }
+        .boxed_local()
+    }
+}
+
+/// `timeout [-k D] [-s SIG] [--foreground] [--preserve-status] DURATION COMMAND [ARG]...`.
+/// The command goes through `dispatch_subcommand` (same route and `--root` rules as `env` and
+/// `xargs`) under a private `ExecStats`, so only this command is aborted at the deadline.
+/// Signal and kill-after options are accepted and ignored: expiry always terminates the job.
+pub(crate) fn run_timeout_sync(
+    args: &[String],
+    cwd: &Path,
+    env: &HashMap<std::ffi::OsString, std::ffi::OsString>,
+    ctx: &ExecCtx,
+    stdin: Option<ShellPipeReader>,
+    stdout: &mut ShellPipeWriter,
+    stderr: &mut ShellPipeWriter,
+) -> i32 {
+    let usage = "timeout: usage: timeout [-s SIGNAL] [-k DURATION] DURATION COMMAND [ARG]...\n";
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-s" | "-k" | "--signal" | "--kill-after" => i += 2,
+            "--foreground" | "--preserve-status" | "-v" | "--verbose" => i += 1,
+            a if a.starts_with("--signal=") || a.starts_with("--kill-after=") => i += 1,
+            "--" => {
+                i += 1;
+                break;
+            }
+            _ => break,
+        }
+    }
+    let (Some(dur_raw), true) = (args.get(i), args.len() > i + 1) else {
+        pipe_bytes(stdout, stderr, b"", usage.as_bytes());
+        return 125;
+    };
+    let dur = match crate::shell::parse_sleep_duration(dur_raw) {
+        Ok(d) => d,
+        Err(_) => {
+            let msg = format!("timeout: invalid time interval '{dur_raw}'\n");
+            pipe_bytes(stdout, stderr, b"", msg.as_bytes());
+            return 125;
+        }
+    };
+    let rest = &args[i + 1..];
+    let child = ExecCtx {
+        stats: Arc::new(ExecStats::default()),
+        root: ctx.root.clone(),
+        // No abort event: the child wait then polls its abort flag every 50 ms.
+        abort_event: None,
+        allowed_read_files: ctx.allowed_read_files.clone(),
+    };
+    child.set_fallback_pref(ctx.fallback_preference());
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let watcher = {
+        let (parent, own, fired) = (ctx.stats.clone(), child.stats.clone(), fired.clone());
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + dur;
+            loop {
+                let wait = deadline.saturating_duration_since(Instant::now()).min(std::time::Duration::from_millis(10));
+                match done_rx.recv_timeout(wait) {
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    _ => return,
+                }
+                if parent.abort_flag.load(Ordering::Acquire) {
+                    own.abort_flag.store(true, Ordering::Release);
+                    return;
+                }
+                if Instant::now() >= deadline {
+                    fired.store(true, Ordering::Release);
+                    own.abort_flag.store(true, Ordering::Release);
+                    return;
+                }
+            }
+        })
+    };
+    let (code, o, e, used_ext) = dispatch_subcommand(&rest[0], &rest[1..], cwd, env, &child, stdin);
+    drop(done_tx);
+    let _ = watcher.join();
+    if used_ext || child.stats.used_external.load(Ordering::Relaxed) {
+        ctx.stats.used_external.store(true, Ordering::Relaxed);
+    }
+    ctx.record_lossy_replacements(child.stats.lossy_replacements.load(Ordering::Relaxed));
+    pipe_bytes(stdout, stderr, o.as_bytes(), e.as_bytes());
+    if fired.load(Ordering::Acquire) {
+        124
+    } else {
+        code
+    }
 }
 
 pub struct FoldCommand {
@@ -6149,6 +6279,52 @@ mod tests {
             let r = crate::shell::run_command(bad_cmd, None, None).await.unwrap();
             assert_eq!(r.exit_code, 2, "expected exit 2 for `{bad_cmd}`, got out=`{}` err=`{}`", r.stdout, r.stderr);
         }
+    }
+
+    #[tokio::test]
+    async fn du_reports_unreadable_subtrees_and_keeps_readable_totals() {
+        let base = std::env::temp_dir().join(format!("fastsh_du_denied_{}", std::process::id()));
+        let denied = base.join("denied");
+        fs::create_dir_all(&denied).unwrap();
+        fs::write(base.join("readable"), [0; 1024]).unwrap();
+        fs::write(denied.join("hidden"), [0; 1024]).unwrap();
+        let acl = |args: &[&str]| std::process::Command::new("icacls.exe")
+            .arg(&denied).args(args).output().unwrap().status.success();
+        if !acl(&["/deny", "*S-1-1-0:(RD)"]) {
+            fs::remove_dir_all(base).unwrap();
+            return; // Volume lacks ACL support.
+        }
+        let result = crate::shell::run_command("du -s .", Some(&base.to_string_lossy()), None).await;
+        assert!(acl(&["/remove:d", "*S-1-1-0"]));
+        fs::remove_dir_all(base).unwrap();
+        let result = result.unwrap();
+        assert_eq!(result.exit_code, 1);
+        assert_eq!(result.stdout, "1\t.\n");
+        assert!(result.stderr.contains("denied"), "{}", result.stderr);
+    }
+
+    #[tokio::test]
+    async fn du_totals_include_deep_files_and_preserve_depth_and_summary_labels() {
+        let base = std::env::temp_dir().join(format!("fastsh_du_tree_{}", std::process::id()));
+        fs::create_dir_all(base.join("a/deep")).unwrap();
+        fs::create_dir_all(base.join("b")).unwrap();
+        fs::write(base.join("a/deep/file"), [0; 1024]).unwrap();
+        fs::write(base.join("a/file"), [0; 1]).unwrap();
+        fs::write(base.join("file"), [0; 1024]).unwrap();
+        let cwd = base.to_string_lossy();
+        for (cmd, expected) in [
+            ("du .", "3\t.\n2\ta\n1\ta/deep\n0\tb\n"),
+            ("du -d 1 .", "3\t.\n2\ta\n0\tb\n"),
+            ("du -d 0 ./a", "2\ta\n"),
+            ("du -s ./a b", "2\t./a\n0\tb\n"),
+            ("du -sh .", "2.0KB\t.\n"),
+        ] {
+            let r = crate::shell::run_command_with_root(cmd, Some(&cwd), None, Some(&base))
+                .await.unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd}: {}", r.stderr);
+            assert_eq!(r.stdout, expected, "{cmd}");
+        }
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[tokio::test]

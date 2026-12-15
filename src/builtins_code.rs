@@ -618,6 +618,7 @@ enum JqExpr {
     Pipe(Box<JqExpr>, Box<JqExpr>),
     Comma(Box<JqExpr>, Box<JqExpr>),
     Field(String, bool),
+    Delete(Vec<Value>),
     Index(Box<JqExpr>, bool),
     /// `target[key]` or `target."k_\(.id)"`: evaluates both `target` and `key` against the same input.
     Lookup(Box<(JqExpr, JqExpr)>, bool),
@@ -654,6 +655,7 @@ impl Drop for JqExpr {
                 | JqExpr::Literal(_)
                 | JqExpr::Var(_)
                 | JqExpr::Field(_, _)
+                | JqExpr::Delete(_)
                 | JqExpr::Iter(_) => {}
                 JqExpr::Pipe(a, b) | JqExpr::Comma(a, b) | JqExpr::BinOp(_, a, b) => {
                     stack.push(std::mem::replace(a.as_mut(), JqExpr::Empty));
@@ -1025,8 +1027,20 @@ fn tokenize_jq(src: &str) -> Result<Vec<JqTok>, JqParseError> {
                 return Err(JqParseError::Unsupported("multi-argument functions (`;`)"));
             }
             '@' => {
+                if let Some(rest) = src[i..].strip_prefix("@tsv") {
+                    if !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                        && !rest.trim_start().starts_with('"')
+                    {
+                        toks.push(JqTok {
+                            kind: JqTokKind::Ident("@tsv".into()),
+                            ws_before: cur_ws,
+                        });
+                        i += 4;
+                        continue;
+                    }
+                }
                 return Err(JqParseError::Unsupported(
-                    "`@format` strings (@csv, @tsv, @json, @base64, @uri, @html, @sh, ...)",
+                    "format strings other than standalone @tsv",
                 ));
             }
             _ => {}
@@ -1395,7 +1409,7 @@ impl JqParser {
             "false" => Ok((JqExpr::Literal(Value::Bool(false)), 1)),
             "empty" => Ok((JqExpr::Empty, 1)),
             "if" => self.parse_if_expr(depth),
-            "length" | "keys" | "keys_unsorted" | "values" | "type" | "reverse" | "unique"
+            "@tsv" | "length" | "keys" | "keys_unsorted" | "values" | "type" | "reverse" | "unique"
             | "add" | "min" | "max" | "to_entries" | "from_entries" | "tojson" | "fromjson"
             | "tonumber" | "tostring" | "not" | "sort" | "ascii_downcase" | "ascii_upcase" => {
                 Ok((JqExpr::Builtin(name, None), 1))
@@ -1412,11 +1426,16 @@ impl JqParser {
                     Ok((JqExpr::Builtin(name, None), 1))
                 }
             }
-            "select" | "map" | "sort_by" | "group_by" | "has" | "contains"
+            "del" | "select" | "map" | "map_values" | "sort_by" | "group_by" | "has" | "contains"
             | "startswith" | "endswith" | "test" | "split" | "join" | "ltrimstr" | "rtrimstr" => {
                 self.expect(&JqTokKind::LParen, &format!("jq: '{name}' requires '(...)' argument"))?;
                 let (arg, arg_h) = self.parse_expr(0, true, depth + 1)?;
                 self.expect(&JqTokKind::RParen, &format!("jq: unmatched '(' in '{name}'"))?;
+                if name == "del" {
+                    let mut path = Vec::new();
+                    collect_delete_path(&arg, &mut path)?;
+                    return Ok((JqExpr::Delete(path), 1));
+                }
                 Ok((
                     JqExpr::Builtin(name, Some(Box::new(arg))),
                     Self::check_height(1 + arg_h)?,
@@ -1592,6 +1611,33 @@ impl JqParser {
         }
         Ok((expr, expr_h))
     }
+}
+
+// Reject dynamic paths at parse time so the host jq can still handle them.
+fn collect_delete_path(expr: &JqExpr, path: &mut Vec<Value>) -> Result<(), JqParseError> {
+    let unsupported = || JqParseError::Unsupported("del with a non-literal path");
+    let index = match expr {
+        JqExpr::Field(name, false) => {
+            path.push(Value::String(name.clone()));
+            return Ok(());
+        }
+        JqExpr::Pipe(left, right) => {
+            collect_delete_path(left, path)?;
+            return collect_delete_path(right, path);
+        }
+        JqExpr::Index(key, false) => key.as_ref(),
+        JqExpr::Lookup(pair, false) => {
+            collect_delete_path(&pair.0, path)?;
+            &pair.1
+        }
+        _ => return Err(unsupported()),
+    };
+    match index {
+        JqExpr::Literal(Value::String(s)) => path.push(Value::String(s.clone())),
+        JqExpr::Literal(Value::Number(n)) if n.is_i64() => path.push(Value::Number(n.clone())),
+        _ => return Err(unsupported()),
+    }
+    Ok(())
 }
 
 fn parse_jq_expr(raw: &str) -> Result<JqExpr, JqParseError> {
@@ -1944,6 +1990,7 @@ fn validate_jq_vars(expr: &JqExpr, vars: &HashMap<String, Value>) -> Result<(), 
             | JqExpr::Empty
             | JqExpr::Literal(_)
             | JqExpr::Field(_, _)
+            | JqExpr::Delete(_)
             | JqExpr::Iter(_) => {}
             JqExpr::Pipe(a, b) | JqExpr::Comma(a, b) | JqExpr::BinOp(_, a, b) => {
                 stack.push(b);
@@ -2006,6 +2053,41 @@ fn eval_jq_with_vars(
     eval_jq_depth(expr, input, 0, vars, abort)
 }
 
+fn jq_delete(mut target: &mut Value, path: &[Value]) -> Result<(), String> {
+    for (i, key) in path.iter().enumerate() {
+        let last = i + 1 == path.len();
+        match (target, key) {
+            (Value::Null, _) => break,
+            (Value::Object(map), Value::String(name)) => {
+                let Some(pos) = map.entries.iter().position(|(k, _)| k == name) else {
+                    break;
+                };
+                if last {
+                    map.entries.remove(pos);
+                    map.index = None;
+                    map.ensure_index();
+                    break;
+                }
+                target = &mut map.entries[pos].1;
+            }
+            (Value::Array(items), Value::Number(n)) => {
+                let idx = n.as_i64().unwrap();
+                let pos = if idx < 0 { items.len() as i64 + idx } else { idx } as usize;
+                if pos >= items.len() {
+                    break;
+                }
+                if last {
+                    items.remove(pos);
+                    break;
+                }
+                target = &mut items[pos];
+            }
+            (value, _) => return Err(format!("jq: cannot index {} with {}", jq_type_name(value), jq_type_name(key))),
+        }
+    }
+    Ok(())
+}
+
 fn jq_index_into(
     target: &Value,
     key: &Value,
@@ -2059,6 +2141,11 @@ fn eval_jq_depth(
     }
     match expr {
         JqExpr::Identity => Ok(vec![input.clone()]),
+        JqExpr::Delete(path) => {
+            let mut result = input.clone();
+            jq_delete(&mut result, path)?;
+            Ok(vec![result])
+        }
         JqExpr::Empty => Ok(Vec::new()),
         JqExpr::Literal(v) => Ok(vec![v.clone()]),
         JqExpr::StrInterp(parts) => {
@@ -2384,6 +2471,36 @@ fn eval_jq_depth(
             "values" => Ok(if input.is_null() { Vec::new() } else { vec![input.clone()] }),
             "type" => Ok(vec![Value::String(jq_type_name(input).into())]),
             "not" => Ok(vec![Value::Bool(!jq_truthy(input))]),
+            "@tsv" => {
+                let Value::Array(fields) = input else {
+                    return Err("jq: @tsv requires an array".into());
+                };
+                let mut row = String::new();
+                for (i, field) in fields.iter().enumerate() {
+                    if i != 0 {
+                        row.push('\t');
+                    }
+                    match field {
+                        Value::Null => {}
+                        Value::String(s) => {
+                            for c in s.chars() {
+                                match c {
+                                    '\t' => row.push_str("\\t"),
+                                    '\r' => row.push_str("\\r"),
+                                    '\n' => row.push_str("\\n"),
+                                    '\\' => row.push_str("\\\\"),
+                                    _ => row.push(c),
+                                }
+                            }
+                        }
+                        Value::Array(_) | Value::Object(_) => {
+                            return Err("jq: @tsv fields must be scalars".into());
+                        }
+                        _ => row.push_str(&jq_value_to_string(field)),
+                    }
+                }
+                Ok(vec![Value::String(row)])
+            }
             "tostring" => Ok(vec![Value::String(jq_value_to_string(input))]),
             "tojson" => Ok(vec![Value::String(serde_json::to_string(input).unwrap_or_default())]),
             "fromjson" => match input {
@@ -2571,6 +2688,43 @@ fn eval_jq_depth(
                     out.append(&mut eval_jq_depth(sub, item, depth + 1, vars, abort)?);
                 }
                 Ok(vec![Value::Array(out)])
+            }
+            "map_values" => {
+                let Some(sub) = arg else {
+                    return Ok(vec![input.clone()]);
+                };
+                match input {
+                    Value::Array(arr) => {
+                        let mut out = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            if abort.load(Ordering::Relaxed) {
+                                return Err("jq: aborted".into());
+                            }
+                            // `.[] |= f`: the first output replaces, no output deletes.
+                            if let Some(v) =
+                                eval_jq_depth(sub, item, depth + 1, vars, abort)?.into_iter().next()
+                            {
+                                out.push(v);
+                            }
+                        }
+                        Ok(vec![Value::Array(out)])
+                    }
+                    Value::Object(m) => {
+                        let mut out = JqMap::new();
+                        for (k, v) in m.iter() {
+                            if abort.load(Ordering::Relaxed) {
+                                return Err("jq: aborted".into());
+                            }
+                            if let Some(nv) =
+                                eval_jq_depth(sub, v, depth + 1, vars, abort)?.into_iter().next()
+                            {
+                                out.insert(k.clone(), nv);
+                            }
+                        }
+                        Ok(vec![Value::Object(Box::new(out))])
+                    }
+                    _ => Err(format!("jq: cannot iterate over {}", jq_type_name(input))),
+                }
             }
             "sort_by" => {
                 let Some(sub) = arg else {
@@ -2870,11 +3024,12 @@ fn strip_rust_visibility(s: &str) -> &str {
     s
 }
 
-fn has_outline_rules(ext: &str) -> bool {
+pub(crate) fn has_outline_rules(ext: &str) -> bool {
     matches!(
         ext,
         "rs" | "py"
             | "pyi"
+            | "rb"
             | "ts"
             | "tsx"
             | "js"
@@ -3170,6 +3325,62 @@ fn is_kotlin_declaration(line: &str) -> bool {
     }
 }
 
+/// Ruby skeleton lines: `class`/`module` constant declarations and `def` methods
+/// (including singleton `def self.x`, operator methods, and `private def x`).
+fn is_ruby_declaration(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return false;
+    }
+    // Ruby nests 2 spaces per level: module > module > class > def lands at 6.
+    if line.len() - trimmed.len() > 6 {
+        return false;
+    }
+    let decl = strip_leading_keywords(
+        trimmed,
+        &["private", "protected", "public", "module_function"],
+    );
+    let Some((keyword, rest)) = decl.split_once(char::is_whitespace) else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    match keyword {
+        "class" | "module" => ruby_const_name_tail(rest).is_some(),
+        "def" => ruby_method_name_tail(rest).is_some(),
+        _ => false,
+    }
+}
+
+/// Consumes `Foo` / `Foo::Bar` and returns the remaining tail (e.g. ` < Base`).
+fn ruby_const_name_tail(s: &str) -> Option<&str> {
+    let mut rest = s;
+    loop {
+        if !rest.chars().next()?.is_uppercase() {
+            return None;
+        }
+        let end = rest
+            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        rest = &rest[end..];
+        match rest.strip_prefix("::") {
+            Some(after) if after.chars().next().is_some_and(char::is_uppercase) => rest = after,
+            _ => return Some(rest),
+        }
+    }
+}
+
+/// Consumes one Ruby method name: `foo`, `foo?`, `foo=`, `self.foo`, `==`, `[]=`, ...
+fn ruby_method_name_tail(s: &str) -> Option<&str> {
+    let name = s
+        .split(|c: char| c.is_whitespace() || c == '(')
+        .next()
+        .unwrap_or("");
+    if name.is_empty() || name.starts_with('#') {
+        return None;
+    }
+    Some(&s[name.len()..])
+}
+
 fn is_markdown_heading(line: &str) -> bool {
     // CommonMark: only up to 3 leading *spaces*; a tab-indented `#` is a code block.
     let trimmed = line.trim_start_matches(' ');
@@ -3196,6 +3407,9 @@ pub(crate) fn is_outline_line(ext: &str, line: &str) -> bool {
     }
     if matches!(ext, "kt" | "kts") {
         return is_kotlin_declaration(line);
+    }
+    if ext == "rb" {
+        return is_ruby_declaration(line);
     }
     let trimmed = line.trim_start();
     if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with("--") {
@@ -3280,6 +3494,7 @@ pub(crate) fn looks_like_code_symbol(line: &str) -> bool {
     // Keep Markdown `#` headings strictly out of `looks_like_code_symbol` (used by `digest.rs`).
     is_outline_line("rs", line)
         || is_outline_line("py", line)
+        || is_outline_line("rb", line)
         || is_outline_line("ts", line)
         || is_outline_line("go", line)
         || is_outline_line("luau", line)
@@ -3359,7 +3574,7 @@ pub(crate) fn run_outline_sync(
                 no_ignore: false,
                 max_depth: None,
                 globs: &[],
-                types: &[],
+                types: &crate::shell::search::FileTypes::Builtin(Vec::new()),
             };
             let outcome = match WorkspaceWalk::collect_files(&walk_cfg, ctx, true, false) {
                 Ok(o) => o,
@@ -3552,32 +3767,6 @@ impl ShellCommand for SliceCommand {
     }
 }
 
-fn parse_slice_spec(spec: &str, default_ctx: usize) -> Option<(&str, usize, usize)> {
-    // Handles Windows paths like `C:/foo/bar.rs:10-20` by scanning from the right!
-    let colon = spec.rfind(':')?;
-    let path_part = &spec[..colon];
-    let range_part = &spec[colon + 1..];
-    if range_part.is_empty() || path_part.is_empty() {
-        return None;
-    }
-    if let Some((a, b)) = range_part.split_once('-') {
-        let s = a.trim().parse::<usize>().ok()?.max(1);
-        let e = if b.trim().is_empty() {
-            s.saturating_add(50)
-        } else {
-            b.trim().parse::<usize>().ok()?.max(s)
-        };
-        Some((path_part, s, e))
-    } else {
-        let center = range_part.trim().parse::<usize>().ok()?.max(1);
-        Some((
-            path_part,
-            center.saturating_sub(default_ctx).max(1),
-            center.saturating_add(default_ctx),
-        ))
-    }
-}
-
 const SLICE_SPECS: &[FlagSpec] = &[
     FlagSpec::usize_range("context", Some('C'), Some("context"), 0, usize::MAX),
     FlagSpec::flag("no_line_number", Some('N'), Some("no-line-number")),
@@ -3598,8 +3787,8 @@ pub(crate) fn run_slice_sync(
             0,
             PosixArgParser::format_usage(
                 "slice",
-                "[OPTIONS] <file:start-end | file:line> [...]",
-                "View line ranges from one or more files.",
+                "[OPTIONS] <file:start-end[,s2-e2] | file:line | file#symbol[,sym2]> [...]",
+                "View line ranges or symbol definitions from one or more files.",
                 SLICE_SPECS,
             ),
             String::new(),
@@ -3620,14 +3809,16 @@ pub(crate) fn run_slice_sync(
     let mut out = String::new();
     let mut err = String::new();
     let mut code = 0;
-    for (idx, raw) in specs.iter().enumerate() {
-        let Some((file_str, start_l, end_l)) = parse_slice_spec(raw, context) else {
+    let mut emitted_sections = 0usize;
+    for raw in &specs {
+        let Some(target) = crate::slice_symbol::parse_slice_target(raw, context) else {
             err.push_str(&format!(
-                "slice: invalid spec '{raw}' (expected file:start-end or file:line)\n"
+                "slice: invalid spec '{raw}' (expected file:start-end[,s2-e2], file:line, or file#symbol)\n"
             ));
             code = 1;
             continue;
         };
+        let file_str = target.file;
         let read = if crate::shell::fence::is_null_device(file_str) {
             // `/dev/null` / `NUL`: an empty file (reported as past EOF), never a path lookup.
             Ok(std::sync::Arc::new(Vec::new()))
@@ -3644,30 +3835,52 @@ pub(crate) fn run_slice_sync(
         };
         match read {
             Ok(bytes) => {
-                if idx > 0 {
-                    out.push('\n');
-                }
                 let decoded =
                     crate::encoding::decode_bytes_smart(&bytes, ctx.fallback_preference(), true);
                 ctx.record_lossy_replacements(decoded.invalid_sequences);
                 let text = decoded.text;
                 let lines: Vec<&str> = text.lines().collect();
-                if lines.is_empty() || start_l > lines.len() {
-                    out.push_str(&format!(
-                        "==> {file_str}:{start_l}-{end_l} (of {}, past EOF) <==\n",
-                        lines.len()
-                    ));
-                    continue;
-                }
-                let s = start_l;
-                let e = end_l.min(lines.len());
-                out.push_str(&format!("==> {file_str}:{s}-{e} (of {}) <==\n", lines.len()));
-                for lnum in s..=e {
-                    let line = lines[lnum - 1].trim_end_matches('\r');
-                    if show_nums {
-                        out.push_str(&format!("{lnum}: {line}\n"));
-                    } else {
-                        out.push_str(&format!("{line}\n"));
+                let resolved_ranges: Vec<(usize, usize)> = match target.selectors {
+                    crate::slice_symbol::SliceSelectors::Ranges(r) => r,
+                    crate::slice_symbol::SliceSelectors::Symbols(syms) => {
+                        let mut found = Vec::new();
+                        for sym in syms {
+                            let ranges =
+                                crate::slice_symbol::resolve_symbol_ranges(&lines, file_str, sym);
+                            if ranges.is_empty() {
+                                err.push_str(&format!(
+                                    "slice: symbol '{sym}' not found in {file_str} (try `outline {file_str}`)\n"
+                                ));
+                                code = 1;
+                            } else {
+                                found.extend(ranges);
+                            }
+                        }
+                        found
+                    }
+                };
+                for (start_l, end_l) in resolved_ranges {
+                    if emitted_sections > 0 {
+                        out.push('\n');
+                    }
+                    emitted_sections += 1;
+                    if lines.is_empty() || start_l > lines.len() {
+                        out.push_str(&format!(
+                            "==> {file_str}:{start_l}-{end_l} (of {}, past EOF) <==\n",
+                            lines.len()
+                        ));
+                        continue;
+                    }
+                    let s = start_l;
+                    let e = end_l.min(lines.len());
+                    out.push_str(&format!("==> {file_str}:{s}-{e} (of {}) <==\n", lines.len()));
+                    for lnum in s..=e {
+                        let line = lines[lnum - 1].trim_end_matches('\r');
+                        if show_nums {
+                            out.push_str(&format!("{lnum}: {line}\n"));
+                        } else {
+                            out.push_str(&format!("{line}\n"));
+                        }
                     }
                 }
             }
@@ -3753,6 +3966,20 @@ mod tests {
             String::from_utf8_lossy(&out).replace("\r\n", "\n"),
             String::from_utf8_lossy(&err).into_owned(),
         )
+    }
+
+    #[test]
+    fn jq_tsv_escapes_fields_and_keeps_templates_eligible_for_fallback() {
+        let filter = r#"["é\t\n\r\\", null, 42, true, ""] | @tsv"#;
+        let (code, out, err) = run_jq_direct(&["-n", "-r", filter], Path::new("."));
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out, "é\\t\\n\\r\\\\\t\t42\ttrue\t\n");
+        for bad in ["1 | @tsv", "[{}] | @tsv", "[[]] | @tsv"] {
+            assert_ne!(run_jq_direct(&["-n", bad], Path::new(".")).0, 0);
+        }
+        for other in ["@csv", "@tsv_extra", r#"@tsv "template""#] {
+            assert!(jq_unsupported_filter_reason(&[other.into()]).is_some());
+        }
     }
 
     #[test]
@@ -3933,6 +4160,21 @@ mod tests {
     }
 
     #[test]
+    fn jq_del_handles_literal_paths_without_accepting_dynamic_filters() {
+        let doc: Value = serde_json::json!({"a":[{"k":1,"v":2},3],"b":4}).into();
+        let eval = |f| eval_jq(&parse_jq_expr(f).unwrap(), &doc, &AtomicBool::new(false));
+        assert_eq!(eval("del(.a)").unwrap(), vec![serde_json::json!({"b":4})]);
+        assert_eq!(eval(r#"del(.a[0]["k"]) | .a[0]"#).unwrap(), vec![serde_json::json!({"v":2})]);
+        assert_eq!(eval("del(.a[0].v) | .a[0]").unwrap(), vec![serde_json::json!({"k":1})]);
+        assert_eq!(eval(".a | del(.[-1])").unwrap(), vec![serde_json::json!([{"k":1,"v":2}])]);
+        assert_eq!(eval("del(.missing.x) | del(.a[9])").unwrap(), vec![doc.clone()]);
+        assert!(eval("del(.b.x)").is_err());
+        for f in ["del(.a[])", "del(.a,.b)", "del(.a[.b])", "del(.a[0:1])"] {
+            assert!(jq_unsupported_filter_reason(&[f.into()]).is_some(), "{f}");
+        }
+    }
+
+    #[test]
     fn jq_tojson_fromjson_and_trimstr_builtins() {
         let no_abort = AtomicBool::new(false);
         let ev = |filter: &str, doc: &Value| {
@@ -3969,6 +4211,49 @@ mod tests {
         );
         assert_eq!(ev(r#".n | ltrimstr("3")"#, &doc).unwrap(), vec![serde_json::json!(3)]);
         assert!(parse_jq_expr("ltrimstr").is_err(), "ltrimstr requires an argument");
+    }
+
+    #[test]
+    fn jq_map_values_keeps_first_output_and_drops_empty() {
+        let no_abort = AtomicBool::new(false);
+        let ev = |filter: &str, doc: &Value| {
+            eval_jq(&parse_jq_expr(filter).unwrap(), doc, &no_abort)
+        };
+
+        let arr: Value = serde_json::json!([1, 2, 3]).into();
+        assert_eq!(
+            ev("map_values(. + 1)", &arr).unwrap(),
+            vec![serde_json::json!([2, 3, 4])]
+        );
+        assert_eq!(
+            ev("map_values(select(. != 2))", &arr).unwrap(),
+            vec![serde_json::json!([1, 3])]
+        );
+        // Update-assignment semantics: only the first output is kept.
+        assert_eq!(
+            ev("map_values(., . + 10)", &arr).unwrap(),
+            vec![serde_json::json!([1, 2, 3])]
+        );
+
+        let obj: Value = serde_json::json!({"a": 1, "b": 2, "c": 3}).into();
+        assert_eq!(
+            ev("map_values(. * 2)", &obj).unwrap(),
+            vec![serde_json::json!({"a": 2, "b": 4, "c": 6})]
+        );
+        assert_eq!(
+            ev("map_values(select(. > 1))", &obj).unwrap(),
+            vec![serde_json::json!({"b": 2, "c": 3})]
+        );
+
+        let empty_arr: Value = serde_json::json!([]).into();
+        let empty_obj: Value = serde_json::json!({}).into();
+        assert_eq!(ev("map_values(.)", &empty_arr).unwrap(), vec![serde_json::json!([])]);
+        assert_eq!(ev("map_values(.)", &empty_obj).unwrap(), vec![serde_json::json!({})]);
+
+        // Strings and null are not iterable, matching `.[] |= f`.
+        let s: Value = serde_json::json!("abc").into();
+        assert!(ev("map_values(.)", &s).is_err());
+        assert!(ev("map_values(.)", &Value::Null).is_err());
     }
 
     #[test]
@@ -4140,6 +4425,95 @@ mod tests {
         assert!(
             out.is_empty() && err.contains("regex") && !err.contains("missing.rs"),
             "{err}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn outline_ruby_declarations_nested_modules_methods_and_operators() {
+        let base = std::env::temp_dir().join(format!("fastsh_outline_ruby_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let source = [
+            "# def commented_out",         // 1
+            "module Billing",              // 2
+            "  class Invoice < Record",     // 3
+            "    def initialize(total)",    // 4
+            "      @total = total",         // 5
+            "    end",                     // 6
+            "",                            // 7
+            "    def self.build = new(0)",  // 8
+            "    private def recalculate!", // 9
+            "    end",                     // 10
+            "",                            // 11
+            "    def ==(other)",            // 12
+            "    end",                     // 13
+            "",                            // 14
+            "    def []=(key, value)",      // 15
+            "    end",                     // 16
+            "  end",                       // 17
+            "end",                         // 18
+            "",                            // 19
+            "  def orphan_helper",         // 20
+            "  end",                       // 21
+            "",                            // 22
+            "        def too_deep",        // 23
+            "      end",                   // 24
+            "  module NestedModule",       // 25
+            "    class InnerClass",        // 26
+            "      def deeply_nested",     // 27
+            "      end",                   // 28
+            "    end",                     // 29
+            "  end",                       // 30
+        ]
+        .join("\n");
+        fs::write(base.join("app.rb"), format!("{source}\n")).unwrap();
+        let ctx = test_ctx();
+
+        assert!(has_outline_rules("rb"));
+        assert!(is_outline_line("rb", "  def nested_method"));
+        assert!(is_outline_line("rb", "    class Nested; end"));
+        assert!(is_outline_line("rb", "module A::B"));
+        assert!(is_outline_line("rb", "def ==(other)"));
+        assert!(is_outline_line("rb", "def []=(key, value)"));
+        assert!(!is_outline_line("rb", "class << self"));
+        assert!(!is_outline_line("rb", "# def commented"));
+        assert!(!is_outline_line("rb", "module_function :helper"));
+        assert!(!is_outline_line("rb", "definitely_not_a_declaration = 1"));
+        assert!(is_outline_line("rb", "      def six_space_method"));
+        assert!(!is_outline_line("rb", "        def too_deep"));
+
+        let (code, out, err) = run_outline_sync(&["app.rb".into()], &base, &ctx);
+        assert_eq!(code, 0, "err={err}");
+        assert_eq!(err, "");
+        assert_eq!(
+            out,
+            "app.rb:2: module Billing\n\
+             app.rb:3:   class Invoice < Record\n\
+             app.rb:4:     def initialize(total)\n\
+             app.rb:8:     def self.build = new(0)\n\
+             app.rb:9:     private def recalculate!\n\
+             app.rb:12:     def ==(other)\n\
+             app.rb:15:     def []=(key, value)\n\
+             app.rb:20:   def orphan_helper\n\
+             app.rb:25:   module NestedModule\n\
+             app.rb:26:     class InnerClass\n\
+             app.rb:27:       def deeply_nested\n"
+        );
+
+        let (code, out, err) =
+            run_outline_sync(&["--match".into(), "def ".into(), "app.rb".into()], &base, &ctx);
+        assert_eq!(code, 0, "err={err}");
+        assert_eq!(
+            out,
+            "app.rb:4:     def initialize(total)\n\
+             app.rb:8:     def self.build = new(0)\n\
+             app.rb:9:     private def recalculate!\n\
+             app.rb:12:     def ==(other)\n\
+             app.rb:15:     def []=(key, value)\n\
+             app.rb:20:   def orphan_helper\n\
+             app.rb:27:       def deeply_nested\n"
         );
 
         let _ = fs::remove_dir_all(&base);

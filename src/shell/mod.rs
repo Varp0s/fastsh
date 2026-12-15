@@ -2,7 +2,10 @@ mod batch;
 mod exec;
 pub(crate) mod fence;
 mod fs_ops;
+#[cfg(test)]
+mod habits_tests;
 mod preprocess;
+mod rewrite;
 pub(crate) mod search;
 mod text_ops;
 
@@ -13,7 +16,7 @@ use std::sync::Arc;
 pub use batch::{run_batch, run_batch_with_opts_cancel, run_batch_with_root};
 #[allow(unused_imports)]
 pub use batch::run_batch_with_opts;
-pub(crate) use exec::{dispatch_subcommand, lookup_env_ci, write_pipes_async};
+pub(crate) use exec::{parse_sleep_duration, dispatch_subcommand, lookup_env_ci, write_pipes_async};
 #[allow(unused_imports)]
 pub use exec::run_command_with_root;
 pub use exec::{is_builtin_name, run_cli_command_with_root, run_command, run_command_with_root_cancel};
@@ -87,6 +90,7 @@ pub(crate) struct ExecMeta {
 
 #[derive(Debug, Default)]
 pub struct ExecStats {
+    pub(crate) display_pipe: parking_lot::Mutex<Option<std::io::PipeWriter>>,
     pub used_builtin: AtomicBool,
     pub used_external: AtomicBool,
     pub reaped_helpers: AtomicUsize,
@@ -3330,6 +3334,8 @@ mod tests {
         assert_eq!(r_fenced.exit_code, 2);
         assert!(!r_fenced.used_external);
         assert!(r_fenced.stderr.contains("unsupported flag '--pcre2'"), "{}", r_fenced.stderr);
+        assert!(r_fenced.stderr.contains("fallback disabled by --root"));
+        assert!(!r_fenced.stderr.contains(&cwd));
 
         // 5. Missing external binary (`PATH=""`) preserves clear exit 2 unsupported flag error
         let r_no_path = run_command("PATH=\"\" rg --pcre2 hello sample.txt", Some(&cwd), None)
@@ -3337,6 +3343,12 @@ mod tests {
             .unwrap();
         assert_eq!(r_no_path.exit_code, 2);
         assert!(r_no_path.stderr.contains("unsupported flag '--pcre2'"), "{}", r_no_path.stderr);
+        assert!(r_no_path.stderr.contains("no host executable found on PATH"));
+        assert!(!r_no_path.stderr.contains(&cwd));
+        let pipe = run_command_with_root("echo '{}' | jq '@csv'", Some(&cwd), None, Some(&base))
+            .await.unwrap();
+        assert_eq!(pipe.exit_code, 3);
+        assert!(pipe.stderr.contains("fallback disabled by --root"));
 
         // 6. Direct Windows System32 trap (`sort --gnu-only-flag` with no Git sort on PATH) never spawns System32\sort.exe
         assert!(exec::is_windows_inbox_trap(std::path::Path::new(
@@ -5526,15 +5538,17 @@ mod tests {
         assert_eq!(r_test.exit_code, 0, "stderr={}", r_test.stderr);
         assert_eq!(r_test.stdout.trim(), "YES");
 
-        // 5. #94: heredocs emit clear error without false ${...} expansion; << in arith/quotes & <<< unaffected
-        let err_hd = run_command("cat <<'EOF'\n${foo.bar}\nEOF", Some(&root_s), Some(5_000))
+        // 5. #94: quoted heredocs stay literal (no false ${...} expansion); unsupported shapes
+        // still get one clear error; << in arith/quotes & <<< unaffected
+        let r_hd = run_command("cat <<'EOF'\n${foo.bar}\nEOF", Some(&root_s), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r_hd.stdout.trim(), "${foo.bar}", "err={}", r_hd.stderr);
+        let err_hd = run_command("echo x | cat <<EOF\nhi\nEOF", Some(&root_s), Some(5_000))
             .await
             .unwrap_err()
             .to_string();
-        assert!(
-            err_hd.contains("heredocs (<<) are not supported"),
-            "err={err_hd}"
-        );
+        assert!(err_hd.contains("heredoc form is not supported"), "err={err_hd}");
         let r_sh = run_command("echo $((1 << 2)) '<<'", Some(&root_s), Some(5_000))
             .await
             .unwrap();

@@ -254,7 +254,7 @@ fn civil_from_days(z: i64) -> NaiveDate {
     }
 }
 
-fn local_ymd_hms_ms(
+pub(crate) fn local_ymd_hms_ms(
     year: i32,
     month: u8,
     day: u8,
@@ -1492,6 +1492,7 @@ fn is_in_process_builtin_op(verb: &str) -> bool {
     matches!(
         verb,
         ":" | "awk"
+            | "base64"
             | "basename"
             | "cat"
             | "cd"
@@ -1529,6 +1530,7 @@ fn is_in_process_builtin_op(verb: &str) -> bool {
             | "rg"
             | "rm"
             | "sed"
+            | "seq"
             | "set"
             | "sha1sum"
             | "sha256sum"
@@ -1539,11 +1541,14 @@ fn is_in_process_builtin_op(verb: &str) -> bool {
             | "slice"
             | "sort"
             | "stat"
+            | "tac"
             | "tail"
             | "tee"
             | "test"
             | "time"
+            | "timeout"
             | "touch"
+            | "tree"
             | "tr"
             | "true"
             | "uniq"

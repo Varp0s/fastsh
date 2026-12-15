@@ -522,6 +522,13 @@ fn is_loopback_port_listening(port: u16, probe_timeout: Duration) -> bool {
         || TcpStream::connect_timeout(&addr_v6, probe_timeout).is_ok()
 }
 
+fn unknown_session(id: &str) -> String {
+    format!(
+        "unknown session '{id}'. Sessions do not survive a fastsh server restart. \
+         Use session(action: list) to check current IDs before starting work again."
+    )
+}
+
 impl SessionManager {
     pub fn new() -> Self {
         Self {
@@ -962,7 +969,7 @@ impl SessionManager {
             let guard = lock_unpoisoned(&self.sessions);
             let sess = guard
                 .get(id)
-                .ok_or_else(|| format!("unknown session '{id}'"))?;
+                .ok_or_else(|| unknown_session(id))?;
             sess.shared.clone()
         };
 
@@ -1082,7 +1089,7 @@ impl SessionManager {
             let guard = lock_unpoisoned(&self.sessions);
             let sess = guard
                 .get(id)
-                .ok_or_else(|| format!("unknown session '{id}'"))?;
+                .ok_or_else(|| unknown_session(id))?;
             (sess.stdin_write.clone(), sess.shared.clone())
         };
 
@@ -1179,7 +1186,7 @@ impl SessionManager {
             let mut guard = lock_unpoisoned(&self.sessions);
             guard
                 .remove(id)
-                .ok_or_else(|| format!("unknown session '{id}'"))?
+                .ok_or_else(|| unknown_session(id))?
         };
 
         let pid = sess.pid;
@@ -2175,6 +2182,22 @@ pub async fn run_doctor() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_session_explains_server_lifetime_and_recovery() {
+        let mgr = SessionManager::new();
+        for result in [
+            mgr.read_opts("s25", None, None, None),
+            mgr.write("s25", "hello"),
+            mgr.kill("s25"),
+        ] {
+            let message = result.unwrap_err();
+            assert!(message.starts_with("unknown session 's25'"));
+            assert!(message.contains("server restart"));
+            assert!(message.contains("action: list"));
+        }
+        assert!(mgr.list().unwrap().contains("no active sessions"));
+    }
 
     #[test]
     fn session_start_wait_for_banner_and_kill_work() {

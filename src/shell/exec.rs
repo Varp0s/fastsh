@@ -24,10 +24,10 @@ use crate::builtins_code::{
 };
 use crate::builtins_text::{
     run_awk_sync, run_compact_sync, run_cut_sync, run_date_sync, run_du_sync, run_env_sync,
-    run_fold_sync, run_hostname_sync, run_nl_sync, run_path_util_sync, run_printenv_sync,
+    run_fold_sync, run_hostname_sync, run_nl_sync, run_path_util_sync, run_printenv_sync, run_timeout_sync,
     run_printf_sync, run_stat_sync, run_tee_sync, run_time_sync, run_touch_sync, run_tr_sync,
     run_which_sync, run_whoami_sync, run_xargs_sync, AwkCommand, CompactCommand, CutCommand,
-    DuCommand, EnvCommand, FoldCommand, NlCommand, PathUtilCommand, PathUtilKind, PrintenvCommand,
+    DuCommand, EnvCommand, FoldCommand, NlCommand, TimeoutCommand, PathUtilCommand, PathUtilKind, PrintenvCommand,
     PrintfCommand, StatCommand, SysUtilCommand, SysUtilKind, TeeCommand, TimeCommand,
     TouchCommand, TrCommand, WhichCommand, XargsCommand,
 };
@@ -60,8 +60,9 @@ use super::preprocess::{
     ARITH_EXEC_INTERNAL, HEREDOC_UNSUPPORTED_MSG, DYN_EXEC_INTERNAL, MAX_SHELL_NEST_DEPTH, MULTI_REDIR_INTERNAL,
     PARAM_EXEC_INTERNAL, WORD_EXEC_INTERNAL, WORD_SETVAR_INTERNAL,
 };
+use crate::builtins_small::{run_small_sync, SmallCommand, SmallKind};
 use super::search::{
-    run_fd_sync, run_find_sync, run_search_sync, FdCommand, FindCommand, SearchCommand,
+    run_fd_sync, run_find_sync, run_search_sync, run_tree_sync, FdCommand, FindCommand, SearchCommand, TreeCommand,
 };
 use super::text_ops::{
     run_diff_sync, run_sed_sync, run_sort_sync, run_uniq_sync, DiffCommand, SedCommand,
@@ -392,6 +393,24 @@ fn d_fd(
     }
 }
 
+fn d_tree(
+    _n: &str,
+    args: &[String],
+    cwd: &Path,
+    _env: &HashMap<OsString, OsString>,
+    ctx: &ExecCtx,
+    _stdin: Option<ShellPipeReader>,
+) -> (i32, String, String) {
+    match run_tree_sync(args, cwd, ctx) {
+        Ok((code, out)) => (code, out, String::new()),
+        Err(e) => (
+            if e.starts_with("[blocked by --root") { 1 } else { 2 },
+            String::new(),
+            format!("tree: {e}\n"),
+        ),
+    }
+}
+
 fn d_find(
     _n: &str,
     args: &[String],
@@ -702,7 +721,7 @@ fn d_printf(
     run_printf_sync(args)
 }
 
-fn parse_sleep_duration(raw: &str) -> Result<Duration, String> {
+pub(crate) fn parse_sleep_duration(raw: &str) -> Result<Duration, String> {
     if raw.is_empty() {
         return Err("sleep: invalid time interval ''".to_string());
     }
@@ -877,6 +896,40 @@ fn d_time(
     })
 }
 
+fn d_timeout(
+    _n: &str,
+    args: &[String],
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+    ctx: &ExecCtx,
+    stdin: Option<ShellPipeReader>,
+) -> (i32, String, String) {
+    run_with_captured_pipes(ctx, stdin, |st, out, err| {
+        let s_opt = if stdin_is_connected(&st) {
+            Some(st)
+        } else {
+            None
+        };
+        run_timeout_sync(args, cwd, env, ctx, s_opt, out, err)
+    })
+}
+
+fn d_small(
+    n: &str,
+    args: &[String],
+    cwd: &Path,
+    _env: &HashMap<OsString, OsString>,
+    ctx: &ExecCtx,
+    stdin: Option<ShellPipeReader>,
+) -> (i32, String, String) {
+    let kind = match n {
+        "seq" => SmallKind::Seq,
+        "tac" => SmallKind::Tac,
+        _ => SmallKind::Base64,
+    };
+    run_with_captured_pipes(ctx, stdin, |st, out, err| run_small_sync(kind, args, cwd, ctx, st, out, err))
+}
+
 fn d_fetch(
     _n: &str,
     args: &[String],
@@ -946,6 +999,7 @@ static BUILTIN_REGISTRY: &[BuiltinSpec] = &[
     BuiltinSpec::full("rg", Some(|c, _, _| Some(Rc::new(SearchCommand { is_rg: true, ctx: c.clone() }))), d_search, DirectTier::Fast, false, false),
     BuiltinSpec::full("grep", Some(|c, _, _| Some(Rc::new(SearchCommand { is_rg: false, ctx: c.clone() }))), d_search, DirectTier::Fast, false, false),
     BuiltinSpec::full("fd", Some(|c, _, _| Some(Rc::new(FdCommand { ctx: c.clone() }))), d_fd, DirectTier::Fast, false, false),
+    BuiltinSpec::full("tree", Some(|c, _, _| Some(Rc::new(TreeCommand { ctx: c.clone() }))), d_tree, DirectTier::Fast, false, false),
     BuiltinSpec::full("find", Some(|c, _, _| Some(Rc::new(FindCommand { ctx: c.clone() }))), d_find, DirectTier::None, false, false),
     BuiltinSpec::full("ls", Some(|c, _, _| Some(Rc::new(LsCommand { ctx: c.clone() }))), d_ls, DirectTier::Fast, false, false),
     BuiltinSpec::full("cat", Some(|c, _, _| Some(Rc::new(CatCommand { ctx: c.clone() }))), d_cat, DirectTier::Fast, false, false),
@@ -976,6 +1030,10 @@ static BUILTIN_REGISTRY: &[BuiltinSpec] = &[
     BuiltinSpec::full("whoami", Some(|c, _, _| Some(Rc::new(SysUtilCommand { ctx: c.clone(), kind: SysUtilKind::Whoami }))), d_sys_util, DirectTier::Instant, false, false).with_env(),
     BuiltinSpec::full("printenv", Some(|c, _, _| Some(Rc::new(PrintenvCommand { ctx: c.clone() }))), d_printenv, DirectTier::Instant, false, false).with_env(),
     BuiltinSpec::full("time", Some(|c, _, _| Some(Rc::new(TimeCommand { ctx: c.clone() }))), d_time, DirectTier::Fast, false, false).with_env(),
+    BuiltinSpec::full("timeout", Some(|c, _, _| Some(Rc::new(TimeoutCommand { ctx: c.clone() }))), d_timeout, DirectTier::Fast, false, false).with_env(),
+    BuiltinSpec::full("seq", Some(|c, _, _| Some(Rc::new(SmallCommand { ctx: c.clone(), kind: SmallKind::Seq }))), d_small, DirectTier::Fast, false, false),
+    BuiltinSpec::full("tac", Some(|c, _, _| Some(Rc::new(SmallCommand { ctx: c.clone(), kind: SmallKind::Tac }))), d_small, DirectTier::Fast, false, false),
+    BuiltinSpec::full("base64", Some(|c, _, _| Some(Rc::new(SmallCommand { ctx: c.clone(), kind: SmallKind::Base64 }))), d_small, DirectTier::Fast, false, false),
     BuiltinSpec::full("fold", Some(|c, _, _| Some(Rc::new(FoldCommand { ctx: c.clone() }))), d_fold, DirectTier::Fast, false, false),
     BuiltinSpec::full("compact", Some(|c, _, _| Some(Rc::new(CompactCommand { ctx: c.clone() }))), d_compact, DirectTier::Fast, false, false),
     BuiltinSpec::full("awk", Some(|c, _, _| Some(Rc::new(AwkCommand { ctx: c.clone() }))), d_awk, DirectTier::Fast, false, false),
@@ -1188,6 +1246,8 @@ fn check_unsupported_flag_for_fallback(name: &str, args: &[String]) -> Option<St
     match PosixArgParser::parse(name, specs, args, opts) {
         Err(msg) if msg.contains("unsupported flag") => Some(msg),
         Ok(_) if name == "jq" => crate::builtins_code::jq_unsupported_filter_reason(args),
+        Ok(parsed) if name == "fd" => parsed.last_str("changed_within")
+            .and_then(|raw| super::search::fd_changed_within(raw).err()),
         _ => None,
     }
 }
@@ -1238,23 +1298,27 @@ fn resolve_safe_external_fallback(
     cwd: &Path,
     env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
-) -> Option<PathBuf> {
-    if !is_unsupported_flag_fallback_allowed(name, ctx) {
-        return None;
+) -> Result<PathBuf, &'static str> {
+    if ctx.root.is_some() {
+        return Err("external fallback disabled by --root");
     }
-    let exe = runner_win::resolve_executable(OsStr::new(name), cwd, env).ok()?;
+    if !is_unsupported_flag_fallback_allowed(name, ctx) {
+        return Err("external fallback unavailable for this command");
+    }
+    let exe = runner_win::resolve_executable(OsStr::new(name), cwd, env)
+        .map_err(|_| "no host executable found on PATH")?;
     if is_windows_inbox_trap(&exe) {
-        return None;
+        return Err("external fallback blocked for a Windows system executable");
     }
     if let Ok(self_exe) = std::env::current_exe() {
         if exe
             .to_string_lossy()
             .eq_ignore_ascii_case(&self_exe.to_string_lossy())
         {
-            return None;
+            return Err("external fallback would invoke fastsh itself");
         }
     }
-    Some(exe)
+    Ok(exe)
 }
 
 impl ShellCommand for OptOutBuiltinCommand {
@@ -1270,37 +1334,31 @@ impl ShellCommand for OptOutBuiltinCommand {
         } else {
             let arg_strs = arg_strings(&context.args);
             if let Some(reason) = check_unsupported_flag_for_fallback(self.spec.name, &arg_strs) {
-                if resolve_safe_external_fallback(
-                    self.spec.name,
-                    context.state.cwd(),
-                    context.state.env_vars(),
-                    &self.ctx,
-                )
-                .is_some()
-                {
-                    let fallback_msg = format!(
-                        "[fastsh: {reason} — falling back to external '{}']",
-                        self.spec.name
-                    );
-                    let mut fallback_stderr = context.stderr.clone();
-                    let command_name = self.spec.name.to_string();
-                    let ctx = self.ctx.clone();
-                    let deadline = self.deadline;
-                    return async move {
-                        let _ = tokio::task::spawn_blocking(move || {
-                            let _ = fallback_stderr.write_line(&fallback_msg);
-                        })
-                        .await;
-                        ExternalWinCommand {
-                            command_name,
-                            ctx,
-                            deadline,
-                        }
-                        .execute(context)
-                        .await
+                let name = self.spec.name;
+                let cwd = context.state.cwd().clone();
+                let env = context.state.env_vars().clone();
+                let ctx = self.ctx.clone();
+                let deadline = self.deadline;
+                let builtin = self.builtin.clone();
+                return async move {
+                    let probe_ctx = ctx.clone();
+                    let probe = tokio::task::spawn_blocking(move || {
+                        resolve_safe_external_fallback(name, &cwd, &env, &probe_ctx)
+                    }).await.unwrap_or(Err("external lookup failed"));
+                    if let Err(why) = probe {
+                        let stderr = context.stderr.clone();
+                        let result = builtin.execute(context).await;
+                        let msg = format!("[fastsh: {name}: {why}]\n");
+                        write_pipes_async(ShellPipeWriter::null(), stderr, Vec::new(), msg.into_bytes()).await;
+                        return result;
                     }
-                    .boxed_local();
-                }
+                    let fallback_msg = format!(
+                        "[fastsh: {reason} — falling back to external '{name}']\n"
+                    );
+                    write_pipes_async(ShellPipeWriter::null(), context.stderr.clone(), Vec::new(), fallback_msg.into_bytes()).await;
+                    ExternalWinCommand { command_name: name.to_string(), ctx, deadline }
+                        .execute(context).await
+                }.boxed_local();
             }
             self.builtin.execute(context)
         }
@@ -5055,7 +5113,7 @@ async fn try_direct_builtin(
     if !spec.needs_process_env && is_unsupported_flag_fallback_allowed(&lower, &ctx) {
         if let Some(reason) = check_unsupported_flag_for_fallback(&lower, &args) {
             let proc_env = runner_win::cached_process_env();
-            if let Some(exe) = resolve_safe_external_fallback(&lower, cwd, &proc_env, &ctx) {
+            if let Ok(exe) = resolve_safe_external_fallback(&lower, cwd, &proc_env, &ctx) {
                 pre_fallback = Some(
                     run_direct_external_fallback(
                         &lower,
@@ -5071,6 +5129,9 @@ async fn try_direct_builtin(
                     )
                     .await?,
                 );
+            } else {
+                // Preserve the actual lookup reason in dispatch_subcommand.
+                direct_env = proc_env;
             }
         }
     }
@@ -5153,7 +5214,7 @@ async fn try_direct_builtin(
         && is_unsupported_flag_fallback_allowed(&lower, &ctx)
     {
         let proc_env = runner_win::cached_process_env();
-        if let Some(exe) = resolve_safe_external_fallback(&lower, cwd, &proc_env, &ctx) {
+        if let Ok(exe) = resolve_safe_external_fallback(&lower, cwd, &proc_env, &ctx) {
             let reason = stderr.lines().next().unwrap_or("unsupported flag").trim().to_string();
             (exit_code, stdout, stderr) = run_direct_external_fallback(
                 &lower, exe, args, &reason, cwd, proc_env, &ctx, start, timeout_ms, cancel,
@@ -5255,6 +5316,9 @@ pub(super) async fn run_command_with_root_env_and_files_cancel_opts(
         ));
     }
 
+    let hd_rewritten = super::rewrite::rewrite_heredocs(cmd).map_err(anyhow::Error::msg)?;
+    let sugar = super::rewrite::rewrite_brace_groups(&hd_rewritten).map_err(anyhow::Error::msg)?;
+    let cmd: &str = &sugar;
     validate_shell_complexity(cmd).map_err(anyhow::Error::msg)?;
     let normalized_cmd = preprocess_command_cow(cmd);
     let rewrite_table = RewriteTable::default();
@@ -5436,6 +5500,13 @@ pub(super) async fn run_command_with_root_env_and_files_cancel_opts(
                 };
                 let (stdout_r, stdout_w) = pipe();
                 let (stderr_r, stderr_w) = pipe();
+                // A pipeline stage and the final capture both use OsPipe. Keep a
+                // duplicate only for commands that may need rg's display default.
+                if ast_info.has_dynamic_command || ast_info.used_builtins.contains("rg") {
+                    if let ShellPipeWriter::OsPipe(writer) = &stdout_w {
+                        *stats_for_thread.display_pipe.lock() = Some(writer.try_clone()?);
+                    }
+                }
 
                 let stdout_handle =
                     pipe_to_capped_vec_handle(stdout_r, runner_win::MAX_PIPE_CAPTURE_BYTES);
@@ -5543,6 +5614,8 @@ pub(super) async fn run_command_with_root_env_and_files_cancel_opts(
                 } else {
                     exec_fut.await
                 };
+                // Release the duplicate before waiting for EOF on the capture.
+                stats_for_thread.display_pipe.lock().take();
                 if let Some(bt) = bg_grace_task {
                     bt.abort();
                 }
@@ -5903,11 +5976,14 @@ pub(crate) fn dispatch_subcommand(
     let lower = cmd_name.to_ascii_lowercase();
     if let Some(spec) = BUILTIN_REGISTRY.iter().find(|b| b.name == lower) {
         if !is_builtin_opted_out_env(spec, Some(env), ctx.root.is_some()) {
-            let fallback_ext = check_unsupported_flag_for_fallback(&lower, args)
-                .filter(|_| resolve_safe_external_fallback(&lower, cwd, env, ctx).is_some());
-            if fallback_ext.is_none() {
-                if let Some(dispatch) = spec.direct_dispatch {
-                    let (c, o, e) = dispatch(&lower, args, cwd, env, ctx, stdin_opt);
+            if let Some(dispatch) = spec.direct_dispatch {
+                let probe = check_unsupported_flag_for_fallback(&lower, args)
+                    .map(|_| resolve_safe_external_fallback(&lower, cwd, env, ctx));
+                if !matches!(probe, Some(Ok(_))) {
+                    let (c, o, mut e) = dispatch(&lower, args, cwd, env, ctx, stdin_opt);
+                    if let Some(Err(why)) = probe {
+                        e.push_str(&format!("[fastsh: {lower}: {why}]\n"));
+                    }
                     return (c, o, e, false);
                 }
             }

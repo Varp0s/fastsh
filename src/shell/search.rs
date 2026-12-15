@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use aho_corasick::AhoCorasick;
-use deno_task_shell::{ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader};
+use deno_task_shell::{ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader, ShellPipeWriter};
 use futures::future::LocalBoxFuture;
 use futures::FutureExt;
 use grep_matcher::{Matcher, NoError};
@@ -172,6 +172,20 @@ fn matches_single_type(ext_lower: &str, t: &str) -> bool {
     }
 }
 
+pub(crate) enum FileTypes {
+    Builtin(Vec<String>),
+    Custom(ignore::types::Types),
+}
+
+impl FileTypes {
+    fn matches(&self, path: &Path, ext_lower: &str) -> bool {
+        match self {
+            Self::Builtin(types) => matches_types(ext_lower, types),
+            Self::Custom(types) => !types.matched(path, false).is_ignore(),
+        }
+    }
+}
+
 fn matches_types(ext_lower: &str, types: &[String]) -> bool {
     if types.is_empty() {
         return true;
@@ -205,7 +219,7 @@ pub(crate) struct WalkConfig<'a> {
     pub no_ignore: bool,
     pub max_depth: Option<usize>,
     pub globs: &'a [String],
-    pub types: &'a [String],
+    pub types: &'a FileTypes,
 }
 
 #[derive(Clone, Debug)]
@@ -456,7 +470,7 @@ impl WorkspaceWalk {
                                         {
                                             continue;
                                         }
-                                        if !matches_types(&e.ext_lower, cfg.types) {
+                                        if !cfg.types.matches(&e.abs_path, &e.ext_lower) {
                                             continue;
                                         }
                                         if let Some(ov_ref) = ov {
@@ -694,7 +708,7 @@ impl WorkspaceWalk {
                     if files_only && !is_f {
                         return WalkState::Continue;
                     }
-                    if !matches_types(&ext_lower, cfg.types) {
+                    if !cfg.types.matches(path, &ext_lower) {
                         return WalkState::Continue;
                     }
                     if let Some(ov_ref) = ov {
@@ -859,18 +873,22 @@ impl WorkspaceWalk {
 // ============================================================================
 
 pub(super) const RG_FLAGS: &[FlagSpec] = &[
+    FlagSpec::str("type_add", None, Some("type-add")),
     FlagSpec::flag("ignore_case", Some('i'), Some("ignore-case")),
     FlagSpec::flag("smart_case", Some('S'), Some("smart-case")),
     FlagSpec::flag("case_sensitive", Some('s'), Some("case-sensitive")),
     FlagSpec::flag("fixed_strings", Some('F'), Some("fixed-strings")),
     FlagSpec::flag("word_regexp", Some('w'), Some("word-regexp")),
+    FlagSpec::flag("line_regexp", Some('x'), Some("line-regexp")),
     FlagSpec::flag("invert_match", Some('v'), Some("invert-match")),
     FlagSpec::flag("line_number", Some('n'), Some("line-number")),
     FlagSpec::flag("no_line_number", Some('N'), Some("no-line-number")),
     FlagSpec::flag("files_with_matches", Some('l'), Some("files-with-matches")),
     FlagSpec::flag("count", Some('c'), Some("count")),
     FlagSpec::flag("counts", None, Some("counts")),
+    FlagSpec::usize_range("max_columns", Some('M'), Some("max-columns"), 0, usize::MAX),
     FlagSpec::flag("files", None, Some("files")),
+    FlagSpec::flag("multiline", Some('U'), Some("multiline")),
     FlagSpec::flag("quiet", Some('q'), Some("quiet")),
     FlagSpec::flag("only_matching", Some('o'), Some("only-matching")),
     FlagSpec::flag("hidden", Some('.'), Some("hidden")),
@@ -882,6 +900,7 @@ pub(super) const RG_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("recursive", Some('r'), Some("recursive")),
     FlagSpec::flag("recursive", Some('R'), None),
     FlagSpec::flag("extended_regexp", None, Some("extended-regexp")),
+    FlagSpec::flag("perl_regexp", Some('P'), Some("perl-regexp")),
     FlagSpec::flag("no_heading", None, Some("no-heading")),
     FlagSpec::opt_str("color", None, Some("color")),
     FlagSpec::str("glob", Some('g'), Some("glob")),
@@ -921,8 +940,12 @@ pub(super) const GREP_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("recursive", Some('r'), Some("recursive")),
     FlagSpec::flag("recursive", Some('R'), None),
     FlagSpec::flag("extended_regexp", Some('E'), Some("extended-regexp")),
+    FlagSpec::flag("perl_regexp", Some('P'), Some("perl-regexp")),
     FlagSpec::flag("no_heading", None, Some("no-heading")),
     FlagSpec::opt_str("color", None, Some("color")),
+    FlagSpec::str("include", None, Some("include")),
+    FlagSpec::str("exclude", None, Some("exclude")),
+    FlagSpec::str("exclude_dir", None, Some("exclude-dir")),
     FlagSpec::str("glob", Some('g'), Some("glob")),
     FlagSpec::str("type", Some('t'), Some("type")),
     FlagSpec::str("type_not", Some('T'), Some("type-not")),
@@ -947,7 +970,12 @@ impl ShellCommand for SearchCommand {
         let is_rg = self.is_rg;
         let ctx = self.ctx.clone();
         async move {
-            let args = arg_strings(&context.args);
+            let mut args = arg_strings(&context.args);
+            if is_rg && !writes_to_display(&context.stdout, &ctx) {
+                // A later explicit -n or -N still wins. External fallback has
+                // already been selected before entering this builtin.
+                args.insert(0, "--no-line-number".into());
+            }
             let cwd = context.state.cwd().clone();
             let env = context.state.env_vars().clone();
             let mut stdout = context.stdout;
@@ -988,6 +1016,19 @@ impl ShellCommand for SearchCommand {
     }
 }
 
+fn writes_to_display(stdout: &ShellPipeWriter, ctx: &ExecCtx) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::CompareObjectHandles;
+
+    let ShellPipeWriter::OsPipe(writer) = stdout else {
+        return matches!(stdout, ShellPipeWriter::Stdout);
+    };
+    ctx.stats.display_pipe.lock().as_ref().is_some_and(|display| {
+        // SAFETY: both pipe handles remain borrowed throughout the comparison.
+        unsafe { CompareObjectHandles(writer.as_raw_handle(), display.as_raw_handle()) != 0 }
+    })
+}
+
 struct SearchSink<'a> {
     matcher: &'a grep_regex::RegexMatcher,
     prefix_name: Option<&'a str>,
@@ -997,6 +1038,7 @@ struct SearchSink<'a> {
     count_only: bool,
     files_with_matches: bool,
     line_nums: bool,
+    max_columns: usize,
     out: &'a mut String,
     count: u64,
     found_any: Option<&'a AtomicBool>,
@@ -1011,12 +1053,25 @@ fn trim_crlf_bytes(mut s: &[u8]) -> &[u8] {
     s
 }
 
+// Like rg, measure the original line including its terminator, or just
+// the matched bytes under -o. Prefixes do not consume the column budget.
+fn render_search_text(bytes: &[u8], limit: usize, context: bool) -> std::borrow::Cow<'_, str> {
+    if limit != 0 && bytes.len() > limit {
+        return if context {
+            "[Omitted long context line]".into()
+        } else {
+            "[Omitted long matching line]".into()
+        };
+    }
+    String::from_utf8_lossy(trim_crlf_bytes(bytes))
+}
+
 impl Sink for SearchSink<'_> {
     type Error = io::Error;
 
     fn matched(
         &mut self,
-        _searcher: &grep_searcher::Searcher,
+        searcher: &grep_searcher::Searcher,
         mat: &SinkMatch<'_>,
     ) -> Result<bool, Self::Error> {
         if self.abort_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
@@ -1035,8 +1090,15 @@ impl Sink for SearchSink<'_> {
         let line_bytes = trim_crlf_bytes(mat.bytes());
         let lnum = mat.line_number().unwrap_or(0);
         if self.only_matching && !self.invert_match {
+            let multi = searcher.multi_line();
             let _ = self.matcher.find_iter(line_bytes, |m| {
-                let snip = String::from_utf8_lossy(&line_bytes[m.start()..m.end()]);
+                let snip = render_search_text(&line_bytes[m.start()..m.end()], self.max_columns, false);
+                // A multi-line block starts at `lnum`; count the newlines before this match.
+                let lnum = if multi {
+                    lnum + line_bytes[..m.start()].iter().filter(|&&b| b == b'\n').count() as u64
+                } else {
+                    lnum
+                };
                 let _ = match (self.prefix_name, self.line_nums) {
                     (Some(p), true) => writeln!(self.out, "{p}:{lnum}:{snip}"),
                     (Some(p), false) => writeln!(self.out, "{p}:{snip}"),
@@ -1045,8 +1107,20 @@ impl Sink for SearchSink<'_> {
                 };
                 true
             });
+        } else if searcher.multi_line() {
+            // A -U match spans whole lines: print each with its own line number, like rg.
+            for (k, line) in mat.bytes().split_inclusive(|&b| b == b'\n').enumerate() {
+                let text = render_search_text(line, self.max_columns, false);
+                let n = lnum + k as u64;
+                let _ = match (self.prefix_name, self.line_nums) {
+                    (Some(p), true) => writeln!(self.out, "{p}:{n}:{text}"),
+                    (Some(p), false) => writeln!(self.out, "{p}:{text}"),
+                    (None, true) => writeln!(self.out, "{n}:{text}"),
+                    (None, false) => writeln!(self.out, "{text}"),
+                };
+            }
         } else {
-            let text = String::from_utf8_lossy(line_bytes);
+            let text = render_search_text(mat.bytes(), self.max_columns, false);
             let _ = match (self.prefix_name, self.line_nums) {
                 (Some(p), true) => writeln!(self.out, "{p}:{lnum}:{text}"),
                 (Some(p), false) => writeln!(self.out, "{p}:{text}"),
@@ -1068,8 +1142,7 @@ impl Sink for SearchSink<'_> {
         if !matches!(ctx.kind(), SinkContextKind::Before | SinkContextKind::After) {
             return Ok(true);
         }
-        let line_bytes = trim_crlf_bytes(ctx.bytes());
-        let text = String::from_utf8_lossy(line_bytes);
+        let text = render_search_text(ctx.bytes(), self.max_columns, true);
         let lnum = ctx.line_number().unwrap_or(0);
         let _ = match (self.prefix_name, self.line_nums) {
             (Some(p), true) => writeln!(self.out, "{p}-{lnum}-{text}"),
@@ -1113,6 +1186,7 @@ fn search_slice_matches(
     count_only: bool,
     files_with_matches: bool,
     line_nums: bool,
+    max_columns: usize,
     prefix_name: Option<&str>,
 ) -> Result<(u64, String, Option<u64>), String> {
     let mut out = String::new();
@@ -1125,6 +1199,7 @@ fn search_slice_matches(
         count_only,
         files_with_matches,
         line_nums,
+        max_columns,
         out: &mut out,
         count: 0,
         found_any: None,
@@ -1139,6 +1214,7 @@ fn search_slice_matches(
     Ok((count, out, binary_offset))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_searcher(
     bin_det: BinaryDetection,
     invert_match: bool,
@@ -1147,6 +1223,7 @@ fn build_searcher(
     max_count: Option<u64>,
     grep_encoding: Option<grep_searcher::Encoding>,
     bom_sniffing: bool,
+    multiline: bool,
 ) -> grep_searcher::Searcher {
     let mut b = SearcherBuilder::new();
     b.binary_detection(bin_det)
@@ -1156,11 +1233,42 @@ fn build_searcher(
         .before_context(before_ctx)
         .after_context(after_ctx)
         .max_matches(max_count)
-        .bom_sniffing(bom_sniffing);
+        .bom_sniffing(bom_sniffing)
+        .multi_line(multiline);
     if grep_encoding.is_some() {
         b.encoding(grep_encoding);
     }
     b.build()
+}
+
+/// Rewrites an escaped `\n` outside bracket classes to `(?:\r?\n)`.
+/// shortcut: `\n` inside `[...]` stays LF-only, upgrade if class-based multiline patterns matter.
+fn crlf_tolerant_newlines(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len() + 8);
+    let mut in_class = false;
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some('n') if !in_class => out.push_str("(?:\\r?\\n)"),
+                Some(next) => {
+                    out.push('\\');
+                    out.push(next);
+                }
+                None => out.push('\\'),
+            },
+            '[' => {
+                in_class = true;
+                out.push(c);
+            }
+            ']' => {
+                in_class = false;
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn format_count_line(display: &str, count: u64, show_prefix: bool) -> String {
@@ -1323,6 +1431,7 @@ fn search_one_file(
     files_with_matches: bool,
     show_prefix: bool,
     line_nums: bool,
+    max_columns: usize,
     text_mode: bool,
     encoding_mode: EncodingMode,
     fallback_enc: Option<&'static encoding_rs::Encoding>,
@@ -1347,6 +1456,7 @@ fn search_one_file(
         count_only,
         files_with_matches,
         line_nums,
+        max_columns,
         out: &mut file_out,
         count: 0,
         found_any: Some(found_any),
@@ -1429,6 +1539,18 @@ fn search_one_file(
     Ok(None)
 }
 
+/// `-P` is accepted when the pattern compiles under the Rust regex engine (`\d`, `\w`, ``, lazy
+/// quantifiers, named groups); lookaround and backreferences are not available without PCRE.
+fn invalid_pattern_msg(cmd_name: &str, perl: bool, err: &str) -> String {
+    if perl && (err.contains("look-around") || err.contains("backreference")) {
+        format!(
+            "{cmd_name}: -P: PCRE lookaround and backreferences are not supported (use a plain regex, or pipe through awk/sed)"
+        )
+    } else {
+        format!("{cmd_name}: invalid pattern: {err}")
+    }
+}
+
 pub(super) fn run_search_sync(
     is_rg: bool,
     args: &[String],
@@ -1452,8 +1574,11 @@ pub(super) fn run_search_sync(
     let fixed_strings = parsed.has("fixed_strings");
     // GNU `grep` defaults to POSIX basic regex syntax (`-G`); `-E`, `-F`,
     // and `rg` keep extended / literal syntax untouched.
-    let basic_regexp = !is_rg && !fixed_strings && !parsed.has("extended_regexp");
+    let basic_regexp = !is_rg && !fixed_strings && !parsed.has("extended_regexp") && !parsed.has("perl_regexp");
+    let perl_regexp = parsed.has("perl_regexp");
+    let multiline = is_rg && parsed.has("multiline");
     let word_regexp = parsed.has("word_regexp");
+    let line_regexp = parsed.has("line_regexp");
     let invert_match = parsed.has("invert_match");
     let show_line_numbers = match parsed.last_of(&["line_number", "no_line_number"]) {
         Some("line_number") => Some(true),
@@ -1489,6 +1614,7 @@ pub(super) fn run_search_sync(
         _ => None,
     };
     let max_count = parsed.last_u64("max_count");
+    let max_columns = parsed.last_usize("max_columns").unwrap_or(0);
     let max_depth = parsed.last_usize("max_depth");
     let mut before_ctx: usize = 0;
     let mut after_ctx: usize = 0;
@@ -1503,15 +1629,37 @@ pub(super) fn run_search_sync(
             _ => {}
         }
     }
-    let globs: Vec<String> = parsed.strs("glob").into_iter().map(str::to_string).collect();
-    let mut types: Vec<String> = parsed
-        .strs("type")
-        .into_iter()
-        .map(|t| t.to_ascii_lowercase())
-        .collect();
-    for t in parsed.strs("type_not") {
-        types.push(format!("!{}", t.to_ascii_lowercase()));
+    let mut globs: Vec<String> = parsed.strs("glob").into_iter().map(str::to_string).collect();
+    if !is_rg {
+        // GNU grep filters map onto override globs: `--include=G` whitelists, `--exclude=G` and
+        // `--exclude-dir=D` (directory-only) negate; excludes come last so they win.
+        globs.extend(parsed.strs("include").into_iter().map(str::to_string));
+        globs.extend(parsed.strs("exclude").into_iter().map(|g| format!("!{g}")));
+        globs.extend(parsed.strs("exclude_dir").into_iter().map(|d| format!("!{}/", d.trim_end_matches(['/', '\\']))));
     }
+    let types = if parsed.has("type_add") {
+        // Use ripgrep's type matcher for custom definitions, without changing
+        // the extension shorthand or cost of ordinary searches.
+        let mut builder = ignore::types::TypesBuilder::new();
+        builder.add_defaults();
+        for def in parsed.strs("type_add") {
+            builder.add_def(def).map_err(|e| (2, format!("rg: invalid --type-add: {e}")))?;
+        }
+        for t in parsed.strs("type") {
+            builder.select(t);
+        }
+        for t in parsed.strs("type_not") {
+            builder.negate(t);
+        }
+        FileTypes::Custom(builder.build().map_err(|e| (2, format!("rg: {e}")))?)
+    } else {
+        let mut types: Vec<String> = parsed.strs("type").into_iter()
+            .map(|t| t.to_ascii_lowercase()).collect();
+        for t in parsed.strs("type_not") {
+            types.push(format!("!{}", t.to_ascii_lowercase()));
+        }
+        FileTypes::Builtin(types)
+    };
     let mut patterns: Vec<String> = parsed
         .strs("regexp")
         .into_iter()
@@ -1587,6 +1735,9 @@ pub(super) fn run_search_sync(
         None
     };
 
+    if per_pattern_counts && multiline {
+        return Err((2, "rg: -U/--multiline cannot be combined with --counts".into()));
+    }
     if per_pattern_counts {
         return run_rg_counts(
             cwd,
@@ -1596,6 +1747,7 @@ pub(super) fn run_search_sync(
             fixed_strings,
             case_mode,
             word_regexp,
+            line_regexp,
             hidden,
             no_ignore,
             text_mode,
@@ -1611,18 +1763,32 @@ pub(super) fn run_search_sync(
         );
     }
 
+    // -U on Windows: a `\n` in the pattern must also match CRLF line ends, else it silently misses.
+    let crlf_patterns: Vec<String>;
+    let matcher_patterns = if multiline && !fixed_strings {
+        crlf_patterns = matcher_patterns.iter().map(|p| crlf_tolerant_newlines(p)).collect();
+        &crlf_patterns[..]
+    } else {
+        matcher_patterns
+    };
+
     let mut builder = RegexMatcherBuilder::new();
     builder.fixed_strings(fixed_strings);
-    builder.crlf(true);
+    // grep-regex rejects a newline literal once a line terminator is set, so -U skips crlf
+    // (shortcut: end-of-line anchors then do not stop before CR in CRLF files under -U).
+    builder.crlf(!multiline);
     // Enable `(?m)` so `^` and `$` match every line boundary rather than whole-buffer ends.
     builder.multi_line(true);
     case_mode.apply(&mut builder);
     if word_regexp {
         builder.word(true);
     }
+    if line_regexp {
+        builder.whole_line(true);
+    }
     let matcher = builder
         .build_many(matcher_patterns)
-        .map_err(|e| (2, format!("{cmd_name}: invalid pattern: {e}")))?;
+        .map_err(|e| (2, invalid_pattern_msg(cmd_name, perl_regexp, &e.to_string())))?;
 
     let explicit_grep_enc = match encoding_mode {
         EncodingMode::Explicit(enc) => to_grep_encoding(enc),
@@ -1667,6 +1833,7 @@ pub(super) fn run_search_sync(
             max_count,
             searcher_enc,
             if use_fb { false } else { bom_sniffing },
+            multiline,
         );
         let (match_count, mut out, binary_offset) = search_slice_matches(
             &mut searcher,
@@ -1678,6 +1845,7 @@ pub(super) fn run_search_sync(
             count_only,
             files_with_matches,
             line_nums,
+            max_columns,
             None,
         )
         .map_err(|e| (2, format!("{cmd_name}: {e}")))?;
@@ -1752,6 +1920,7 @@ pub(super) fn run_search_sync(
                 max_count,
                 explicit_grep_enc.clone(),
                 bom_sniffing,
+                multiline,
             );
             let explicit_searcher = if !text_mode && !explicit_files.is_empty() {
                 Some(build_searcher(
@@ -1762,6 +1931,7 @@ pub(super) fn run_search_sync(
                     max_count,
                     explicit_grep_enc.clone(),
                     bom_sniffing,
+                    multiline,
                 ))
             } else {
                 None
@@ -1776,6 +1946,7 @@ pub(super) fn run_search_sync(
                         max_count,
                         Some(ge),
                         false,
+                        multiline,
                     )
                 })
             } else {
@@ -1815,6 +1986,7 @@ pub(super) fn run_search_sync(
                 files_with_matches,
                 show_prefix,
                 line_nums,
+                max_columns,
                 text_mode,
                 encoding_mode,
                 fallback_enc,
@@ -1960,6 +2132,7 @@ pub(super) fn search_cached_tree(
                     max_count,
                     explicit_grep_enc_worker,
                     bom_sniffing,
+                    false,
                 );
                 let mut fallback_searcher = if encoding_mode == EncodingMode::Auto {
                     fallback_enc.and_then(to_grep_encoding).map(|ge| {
@@ -1970,6 +2143,7 @@ pub(super) fn search_cached_tree(
                             after_ctx,
                             max_count,
                             Some(ge),
+                            false,
                             false,
                         )
                     })
@@ -2024,6 +2198,7 @@ pub(super) fn search_cached_tree(
                             files_with_matches,
                             show_prefix,
                             line_nums,
+                            0,
                             text_mode,
                             encoding_mode,
                             fallback_enc,
@@ -2084,6 +2259,7 @@ fn run_rg_counts(
     fixed_strings: bool,
     case_mode: CaseMode,
     word_regexp: bool,
+    line_regexp: bool,
     hidden: bool,
     no_ignore: bool,
     text_mode: bool,
@@ -2092,7 +2268,7 @@ fn run_rg_counts(
     no_messages: bool,
     max_depth: Option<usize>,
     globs: &[String],
-    types: &[String],
+    types: &FileTypes,
     has_stdin: bool,
     stdin: Option<&mut ShellPipeReader>,
     ctx: &ExecCtx,
@@ -2114,8 +2290,11 @@ fn run_rg_counts(
         CaseMode::Sensitive => Some(false),
     };
     let all_ascii = patterns.iter().all(|p| p.is_ascii());
-    let use_ac =
-        fixed_strings && !word_regexp && ac_ci.is_some() && (ac_ci == Some(false) || all_ascii);
+    let use_ac = fixed_strings
+        && !word_regexp
+        && !line_regexp
+        && ac_ci.is_some()
+        && (ac_ci == Some(false) || all_ascii);
     let ac = if use_ac {
         let ci = ac_ci.unwrap();
         Some(
@@ -2137,6 +2316,9 @@ fn run_rg_counts(
                 case_mode.apply(&mut b);
                 if word_regexp {
                     b.word(true);
+                }
+                if line_regexp {
+                    b.whole_line(true);
                 }
                 b.build(pattern)
                     .map_err(|e| (2, format!("rg: invalid pattern '{original}': {e}")))
@@ -2316,7 +2498,7 @@ fn run_rg_files(
     no_ignore: bool,
     max_depth: Option<usize>,
     globs: &[String],
-    types: &[String],
+    types: &FileTypes,
     ctx: &ExecCtx,
 ) -> Result<(i32, String, String), (i32, String)> {
     let walk_cfg = WalkConfig {
@@ -2353,6 +2535,7 @@ fn run_rg_files(
 // ============================================================================
 
 pub(super) const FD_FLAGS: &[FlagSpec] = &[
+    FlagSpec::str("changed_within", None, Some("changed-within")),
     FlagSpec::flag("hidden", Some('H'), Some("hidden")),
     FlagSpec::flag("no_ignore", Some('I'), Some("no-ignore")),
     FlagSpec::flag("ignore_case", Some('i'), Some("ignore-case")),
@@ -2404,6 +2587,27 @@ impl ShellCommand for FdCommand {
     }
 }
 
+pub(super) fn fd_changed_within(raw: &str) -> Result<std::time::SystemTime, String> {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    if let Ok(day) = crate::metrics::NaiveDate::parse(raw) {
+        return Ok(UNIX_EPOCH + Duration::from_millis(day.local_start_ms()));
+    }
+    let invalid = || "expected --changed-within YYYY-MM-DD or a duration like 30m, 2h, 1d".to_string();
+    let end = raw.find(|c: char| !c.is_ascii_digit()).ok_or_else(invalid)?;
+    let (amount, unit) = raw.split_at(end);
+    let seconds = match unit.trim() {
+        "s" | "sec" | "second" | "seconds" => 1,
+        "m" | "min" | "minute" | "minutes" => 60,
+        "h" | "hour" | "hours" => 3600,
+        "d" | "day" | "days" => 86400,
+        "w" | "week" | "weeks" => 604800,
+        _ => return Err(invalid()),
+    };
+    let age = amount.parse::<u64>().ok().and_then(|n| n.checked_mul(seconds)).ok_or_else(invalid)?;
+    SystemTime::now().checked_sub(Duration::from_secs(age)).ok_or_else(invalid)
+}
+
 pub(super) fn run_fd_sync(
     args: &[String],
     cwd: &Path,
@@ -2411,6 +2615,7 @@ pub(super) fn run_fd_sync(
 ) -> Result<(i32, String), String> {
     let parsed = PosixArgParser::parse("fd", FD_FLAGS, args, ParseOptions::default())
         .map_err(|e| e.strip_prefix("fd: ").unwrap_or(&e).to_string())?;
+    let changed_within = parsed.last_str("changed_within").map(fd_changed_within).transpose()?;
 
     let hidden = parsed.has("hidden");
     let no_ignore = parsed.has("no_ignore");
@@ -2522,7 +2727,7 @@ pub(super) fn run_fd_sync(
         no_ignore,
         max_depth,
         globs: &excludes,
-        types: &[],
+        types: &FileTypes::Builtin(Vec::new()),
     };
     let ov_base = WorkspaceWalk::override_base(&roots, cwd);
     let ov = WorkspaceWalk::compile_overrides(ov_base, &excludes)?;
@@ -2565,6 +2770,12 @@ pub(super) fn run_fd_sync(
                     return;
                 }
             }
+            if let Some(cutoff) = changed_within {
+                let modified = fs::symlink_metadata(entry.abs_path).and_then(|m| m.modified());
+                if !modified.is_ok_and(|time| time >= cutoff) {
+                    return;
+                }
+            }
             local.push(if absolute_path {
                 entry.abs_path.to_string_lossy().replace('\\', "/")
             } else {
@@ -2599,6 +2810,139 @@ pub(super) fn run_fd_sync(
     if !out.is_empty() {
         out.push(if null_sep { '\0' } else { '\n' });
     }
+    Ok((0, out))
+}
+
+pub(super) const TREE_FLAGS: &[FlagSpec] = &[
+    FlagSpec::usize_range("level", Some('L'), Some("level"), 1, usize::MAX),
+    FlagSpec::flag("all", Some('a'), Some("all")),
+    FlagSpec::flag("dirs_only", Some('d'), Some("dirs-only")),
+];
+
+pub(super) struct TreeCommand {
+    pub ctx: ExecCtx,
+}
+
+impl ShellCommand for TreeCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        let ctx = self.ctx.clone();
+        async move {
+            let args = arg_strings(&context.args);
+            let cwd = context.state.cwd().clone();
+            let mut stdout = context.stdout;
+            let mut stderr = context.stderr;
+            let code = tokio::task::spawn_blocking(move || match run_tree_sync(&args, &cwd, &ctx) {
+                Ok((code, out)) => {
+                    if !out.is_empty() {
+                        let _ = stdout.write_all(out.as_bytes());
+                    }
+                    code
+                }
+                Err(e) => {
+                    let _ = stderr.write_line(&format!("tree: {e}"));
+                    if e.starts_with("[blocked by --root") { 1 } else { 2 }
+                }
+            })
+            .await
+            .unwrap_or(2);
+            ExecuteResult::from_exit_code(code)
+        }
+        .boxed_local()
+    }
+}
+
+#[derive(Default)]
+struct TreeNode {
+    is_dir: bool,
+    kids: std::collections::BTreeMap<(String, String), TreeNode>,
+}
+
+fn render_tree(node: &TreeNode, prefix: &str, out: &mut String, counts: &mut (usize, usize)) {
+    let last = node.kids.len().saturating_sub(1);
+    for (idx, ((_, name), kid)) in node.kids.iter().enumerate() {
+        let (branch, pad) = if idx == last { ("└── ", "    ") } else { ("├── ", "│   ") };
+        let _ = writeln!(out, "{prefix}{branch}{name}");
+        if kid.is_dir {
+            counts.0 += 1;
+        } else {
+            counts.1 += 1;
+        }
+        render_tree(kid, &format!("{prefix}{pad}"), out, counts);
+    }
+}
+
+/// `tree [-L N] [-a] [-d] [DIR...]`. Shortcut: the listing comes from `run_fd_sync` (same walk,
+/// ignore rules and `--root` fence as `fd`), so there is no tree-specific traversal to audit.
+pub(super) fn run_tree_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, String), String> {
+    let parsed = PosixArgParser::parse("tree", TREE_FLAGS, args, ParseOptions::default())
+        .map_err(|e| e.strip_prefix("tree: ").unwrap_or(&e).to_string())?;
+    let level = parsed.last_usize("level");
+    let (all, dirs_only) = (parsed.has("all"), parsed.has("dirs_only"));
+    let mut targets = parsed.into_positionals();
+    if targets.is_empty() {
+        targets.push(".".to_string());
+    }
+    let mut out = String::new();
+    let mut total = (0usize, 0usize);
+    for t in &targets {
+        let root = ctx.resolve_path(cwd, t, PathAccess::Read)?;
+        if !root.is_dir() {
+            let _ = writeln!(out, "{t} [error opening dir]");
+            continue;
+        }
+        let canon = canonicalize_clean(&root).unwrap_or(root);
+        let mut fd_args: Vec<String> = vec!["--absolute-path".into()];
+        if all {
+            fd_args.push("-H".into());
+        }
+        if let Some(l) = level {
+            fd_args.extend(["-d".into(), l.to_string()]);
+        }
+        if dirs_only {
+            fd_args.extend(["-t".into(), "d".into()]);
+        }
+        fd_args.push(canon.to_string_lossy().into_owned());
+        let (code, listing) = run_fd_sync(&fd_args, cwd, ctx)?;
+        if code != 0 {
+            return Ok((code, out));
+        }
+        let prefix = canon.to_string_lossy().replace('\\', "/");
+        let prefix = prefix.trim_end_matches('/');
+        let mut top = TreeNode::default();
+        for line in listing.lines() {
+            if !line.get(..prefix.len()).is_some_and(|h| h.eq_ignore_ascii_case(prefix)) {
+                continue;
+            }
+            let rel = line[prefix.len()..].trim_matches('/');
+            if rel.is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = rel.split('/').collect();
+            let mut node = &mut top;
+            for (i, part) in parts.iter().enumerate() {
+                node = node.kids.entry((part.to_lowercase(), (*part).to_string())).or_default();
+                if i + 1 < parts.len() {
+                    node.is_dir = true;
+                } else if !node.is_dir {
+                    node.is_dir = fs::symlink_metadata(line).is_ok_and(|m| m.is_dir());
+                }
+            }
+        }
+        let _ = writeln!(out, "{t}");
+        let mut counts = (0usize, 0usize);
+        render_tree(&top, "", &mut out, &mut counts);
+        total.0 += counts.0;
+        total.1 += counts.1;
+    }
+    let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let _ = if dirs_only {
+        writeln!(out, "
+{}", plural(total.0, "directory", "directories"))
+    } else {
+        writeln!(out, "
+{}, {}", plural(total.0, "directory", "directories"), plural(total.1, "file", "files"))
+    };
     Ok((0, out))
 }
 
@@ -2643,6 +2987,34 @@ impl ShellCommand for FindCommand {
 
 /// Pre-scans `find` arguments for unsupported predicates so external fallback can run
 /// before the built-in walks the filesystem.
+fn find_newermt(raw: &str) -> Option<std::time::SystemTime> {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    if let Some(age) = raw.strip_suffix(" ago") {
+        let (amount, unit) = age.split_once(' ')?;
+        let seconds = match unit {
+            "second" | "seconds" => 1,
+            "minute" | "minutes" => 60,
+            "hour" | "hours" => 3600,
+            "day" | "days" => 86400,
+            _ => return None,
+        };
+        let age = amount.parse::<u64>().ok()?.checked_mul(seconds)?;
+        return SystemTime::now().checked_sub(Duration::from_secs(age));
+    }
+    let (day, clock) = raw.split_once([' ', 'T']).unwrap_or((raw, "00:00"));
+    let day = crate::metrics::NaiveDate::parse(day).ok()?;
+    let mut parts = clock.split(':');
+    let hour: u16 = parts.next()?.parse().ok()?;
+    let minute: u16 = parts.next()?.parse().ok()?;
+    let second: u16 = parts.next().unwrap_or("0").parse().ok()?;
+    if hour > 23 || minute > 59 || second > 59 || parts.next().is_some() {
+        return None;
+    }
+    let ms = crate::metrics::local_ymd_hms_ms(day.year, day.month, day.day, hour, minute, second, 0);
+    UNIX_EPOCH.checked_add(Duration::from_millis(ms))
+}
+
 pub(super) fn check_find_unsupported_expr(args: &[String]) -> Option<String> {
     let mut i = 0;
     while i < args.len() {
@@ -2655,7 +3027,13 @@ pub(super) fn check_find_unsupported_expr(args: &[String]) -> Option<String> {
     while i < args.len() {
         match args[i].as_str() {
             "!" | "-not" | "-print" | "-a" | "-and" => i += 1,
-            "-maxdepth" | "-mindepth" | "-type" | "-name" | "-iname" | "-path" => {
+            "-newermt" => {
+                if find_newermt(args.get(i + 1)?).is_none() {
+                    return Some("find: unsupported -newermt date format".into());
+                }
+                i += 2;
+            }
+            "-maxdepth" | "-mindepth" | "-type" | "-name" | "-iname" | "-path" | "-size" => {
                 i += 2;
             }
             "-exec" => {
@@ -2669,6 +3047,65 @@ pub(super) fn check_find_unsupported_expr(args: &[String]) -> Option<String> {
         }
     }
     None
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SizeCmp {
+    Less,
+    Equal,
+    Greater,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SizeFilter {
+    negated: bool,
+    cmp: SizeCmp,
+    /// Threshold in units (see [`parse_find_size`]).
+    n: u64,
+    /// Bytes per unit.
+    unit: u64,
+}
+
+impl SizeFilter {
+    /// GNU `find` rounds the entry size up to whole units before comparing.
+    fn matches(&self, len: u64) -> bool {
+        let units = len.saturating_add(self.unit - 1) / self.unit;
+        let hit = match self.cmp {
+            SizeCmp::Less => units < self.n,
+            SizeCmp::Equal => units == self.n,
+            SizeCmp::Greater => units > self.n,
+        };
+        hit != self.negated
+    }
+}
+
+/// Parse a GNU `find -size` operand: `[+-]N[cwbkMG]`.
+///
+/// `c` is bytes, `w` 2-byte words, `b` 512-byte blocks (the default), and
+/// `k`/`M`/`G` are 1024-based. As in GNU `find`, sizes round up to whole units,
+/// so `-size 1k` matches a 1-byte file but `-size -1k` only matches an empty one.
+fn parse_find_size(v: &str) -> Result<(SizeCmp, u64, u64), String> {
+    let (cmp, rest) = match v.as_bytes().first() {
+        Some(b'+') => (SizeCmp::Greater, &v[1..]),
+        Some(b'-') => (SizeCmp::Less, &v[1..]),
+        _ => (SizeCmp::Equal, v),
+    };
+    let (digits, unit) = match rest.as_bytes().last() {
+        Some(b'c') => (&rest[..rest.len() - 1], 1),
+        Some(b'w') => (&rest[..rest.len() - 1], 2),
+        Some(b'b') => (&rest[..rest.len() - 1], 512),
+        Some(b'k') => (&rest[..rest.len() - 1], 1024),
+        Some(b'M') => (&rest[..rest.len() - 1], 1024 * 1024),
+        Some(b'G') => (&rest[..rest.len() - 1], 1024 * 1024 * 1024),
+        _ => (rest, 512),
+    };
+    if digits.is_empty() {
+        return Err(format!("invalid -size '{v}'"));
+    }
+    let n: u64 = digits
+        .parse()
+        .map_err(|_| format!("invalid -size '{v}'"))?;
+    Ok((cmp, n, unit))
 }
 
 pub(super) fn run_find_sync(
@@ -2701,6 +3138,8 @@ pub(super) fn run_find_sync(
     let mut type_filter: Option<(bool, char)> = None;
     let mut name_filters: Vec<(bool, bool, glob::Pattern)> = Vec::new();
     let mut path_filters: Vec<(bool, glob::Pattern)> = Vec::new();
+    let mut size_filters: Vec<SizeFilter> = Vec::new();
+    let mut newer_filters = Vec::new();
     let mut exec_cmd: Option<(String, Vec<String>, bool)> = None;
 
     let mut next_negated = false;
@@ -2717,6 +3156,13 @@ pub(super) fn run_find_sync(
                 max_depth = Some(v.parse().map_err(|_| format!("invalid -maxdepth '{v}'"))?);
                 next_negated = false;
                 i += 1;
+            }
+            "-newermt" => {
+                let raw = args.get(i + 1).ok_or("-newermt requires a date")?;
+                let cutoff = find_newermt(raw).ok_or("expected -newermt YYYY-MM-DD [HH:MM[:SS]] or 'N days ago'")?;
+                newer_filters.push((next_negated, cutoff));
+                next_negated = false;
+                i += 2;
             }
             "-mindepth" => {
                 i += 1;
@@ -2757,6 +3203,19 @@ pub(super) fn run_find_sync(
                 let pat =
                     glob::Pattern::new(v).map_err(|e| format!("invalid -path '{v}': {e}"))?;
                 path_filters.push((next_negated, pat));
+                next_negated = false;
+                i += 1;
+            }
+            "-size" => {
+                i += 1;
+                let v = args.get(i).ok_or("-size requires a value")?;
+                let (cmp, n, unit) = parse_find_size(v)?;
+                size_filters.push(SizeFilter {
+                    negated: next_negated,
+                    cmp,
+                    n,
+                    unit,
+                });
                 next_negated = false;
                 i += 1;
             }
@@ -2801,6 +3260,7 @@ pub(super) fn run_find_sync(
     let type_filter = Arc::new(type_filter);
     let name_filters = Arc::new(name_filters);
     let path_filters = Arc::new(path_filters);
+    let size_filters = Arc::new(size_filters);
     let cwd_owned = cwd.to_path_buf();
     let single_root_prefix = if roots.len() == 1 {
         Some(Arc::new((
@@ -2830,6 +3290,8 @@ pub(super) fn run_find_sync(
         let type_filter = type_filter.clone();
         let name_filters = name_filters.clone();
         let path_filters = path_filters.clone();
+        let size_filters = size_filters.clone();
+        let newer_filters = &newer_filters;
         let cwd_owned = cwd_owned.clone();
         let single_root_prefix = single_root_prefix.clone();
         let ctx_worker = ctx.clone();
@@ -2872,6 +3334,16 @@ pub(super) fn run_find_sync(
                 }
             }
 
+            if !size_filters.is_empty() {
+                let len = match e.metadata() {
+                    Ok(m) => m.len(),
+                    Err(_) => return WalkState::Continue,
+                };
+                if !size_filters.iter().all(|f| f.matches(len)) {
+                    return WalkState::Continue;
+                }
+            }
+
             let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             let file_name_lower = file_name.to_ascii_lowercase();
             for (neg, ci, pat) in name_filters.iter() {
@@ -2896,6 +3368,14 @@ pub(super) fn run_find_sync(
                 }
             }
 
+            if !newer_filters.is_empty() {
+                let Some(time) = e.metadata().ok().and_then(|m| m.modified().ok()) else {
+                    return WalkState::Continue;
+                };
+                if newer_filters.iter().any(|&(neg, cutoff)| (time > cutoff) == neg) {
+                    return WalkState::Continue;
+                }
+            }
             flush.local.push(rel);
             WalkState::Continue
         })
@@ -3038,6 +3518,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rg_max_columns_limits_rendering_without_changing_matches() {
+        let dir = temp_dir("max_columns");
+        std::fs::write(dir.join("a"), "before\nhit hit\nhit").unwrap();
+        let cwd = dir.to_string_lossy();
+        for (cmd, expected) in [
+            ("rg -M3 -B1 hit a", "1-[Omitted long context line]\n2:[Omitted long matching line]\n3:hit"),
+            ("rg --max-columns=3 -No hit a", "hit\nhit\nhit"),
+            ("rg -M1 -c hit a", "2"),
+            ("rg -M0 -N hit a", "hit hit\nhit"),
+            ("echo éé | rg --max-columns 3 é", "[Omitted long matching line]"),
+        ] {
+            let r = crate::shell::run_command_with_root(cmd, Some(&cwd), None, Some(&dir)).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd}: {}", r.stderr);
+            assert_eq!(r.stdout.trim(), expected, "{cmd}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn grep_uses_basic_regex_operators_by_default() {
         for (command, expected) in [
             (r#"echo "test(1)" | grep "^test(\|^foo""#, "test(1)"),
@@ -3059,6 +3558,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rg_type_add_applies_to_fresh_and_cached_searches() {
+        let dir = temp_dir("type_add");
+        let cwd = dir.to_string_lossy();
+        for name in ["a.txt", "b.log", "c.rs", "Makefile"] {
+            std::fs::write(dir.join(name), "match\n").unwrap();
+        }
+        for (args, names) in [
+            ("--type-add 'example:*.txt' -t example match .", vec!["a.txt"]),
+            ("--type-add 'x:*.{txt,log}' --type-add x:Makefile -tx --files .", vec!["a.txt", "b.log", "Makefile"]),
+            ("--type-add 'x:*.rs' -Tx --files .", vec!["a.txt", "b.log", "Makefile"]),
+            ("--type-add 'rust:*.txt' -trust --files .", vec!["a.txt", "c.rs"]),
+        ] {
+            let cmd = format!("rg {args}");
+            let r = crate::shell::run_command_with_root(&cmd, Some(&cwd), None, Some(&dir)).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd}: {}", r.stderr);
+            assert_eq!(r.stdout.lines().count(), names.len(), "{cmd}: {}", r.stdout);
+            for name in names {
+                assert!(r.stdout.contains(name), "{cmd}: {}", r.stdout);
+            }
+        }
+        let bad = crate::shell::run_command_with_root("rg --type-add invalid match .", Some(&cwd), None, Some(&dir)).await.unwrap();
+        assert_eq!(bad.exit_code, 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn grep_extended_fixed_and_rg_patterns_keep_their_syntax() {
         for (command, expected) in [
             (r"echo cdcd | grep -E '^(ab|cd)+$'", "cdcd"),
@@ -3072,6 +3597,30 @@ mod tests {
             assert_eq!(result.exit_code, 0, "{command}: {}", result.stderr);
             assert_eq!(result.stdout.trim_end(), expected, "{command}");
         }
+    }
+
+    #[tokio::test]
+    async fn rg_line_numbers_default_only_to_display_output() {
+        let dir = temp_dir("rg_display");
+        std::fs::write(dir.join("a"), "match\nmatch\n").unwrap();
+        let cwd = dir.to_string_lossy();
+        for (cmd, expected) in [
+            ("rg match a", "1:match\n2:match"),
+            ("rg -N match a", "match\nmatch"),
+            ("rg -n match a | cat", "1:match\n2:match"),
+            ("rg -o --no-filename match a | sort | uniq -c", "2 match"),
+            ("rg match a > out && cat out", "match\nmatch"),
+            ("rg match a > out 2> err && cat out", "match\nmatch"),
+            ("rg match a 2> err", "1:match\n2:match"),
+            ("echo $(rg match a)", "match match"),
+            ("echo \"$(rg match a)\"", "match\nmatch"),
+            ("grep match a", "match\nmatch"),
+        ] {
+            let result = run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(result.exit_code, 0, "{cmd}: {}", result.stderr);
+            assert_eq!(result.stdout.trim(), expected, "{cmd}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -3098,6 +3647,33 @@ mod tests {
         let r_l = run_command("grep -lc hit a.txt b.txt", Some(&cwd), None).await.unwrap();
         assert!(!r_l.stdout.contains("b.txt"), "-l wins over -c: {}", r_l.stdout);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn find_newermt_is_strict_and_respects_negation() {
+        use super::find_newermt;
+        use std::time::Duration;
+        let dir = temp_dir("newermt");
+        let cwd = dir.to_string_lossy();
+        let day = find_newermt("2024-02-29").unwrap();
+        for (name, seconds) in [("equal", 0), ("later", 1)] {
+            std::fs::File::create(dir.join(name)).unwrap()
+                .set_modified(day + Duration::from_secs(seconds)).unwrap();
+        }
+        for (expr, name) in [
+            ("-newermt 2024-02-29", "later"),
+            ("! -newermt '2024-02-29 00:00'", "equal"),
+            ("-newermt 2024-02-29 ! -newermt 2024-02-29T00:00:01", "later"),
+        ] {
+            let cmd = format!("find . -type f {expr}");
+            let r = crate::shell::run_command_with_root(&cmd, Some(&cwd), None, Some(&dir)).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{}", r.stderr);
+            assert_eq!(r.stdout.trim().trim_start_matches("./"), name);
+        }
+        assert!(find_newermt("2 hours ago").is_some());
+        assert!(find_newermt("2023-02-29").is_none());
+        assert!(find_newermt("2024-01-01 24:00").is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -3138,6 +3714,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fd_changed_within_uses_current_metadata_and_local_dates() {
+        use super::fd_changed_within;
+        use std::fs::{self, File};
+        use std::time::{Duration, SystemTime};
+        let dir = temp_dir("fd_changed");
+        let cwd = dir.to_string_lossy();
+        let old = File::create(dir.join("old.txt")).unwrap();
+        old.set_modified(SystemTime::now() - Duration::from_secs(3 * 86400)).unwrap();
+        fs::write(dir.join("new.txt"), "new").unwrap();
+        for age in ["1d", "48h", "'2 days'", "30m"] {
+            let cmd = format!("fd -t f --changed-within {age} -e txt");
+            let r = crate::shell::run_command_with_root(&cmd, Some(&cwd), None, Some(&dir)).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{}", r.stderr);
+            assert_eq!(r.stdout.trim(), "new.txt");
+        }
+        old.set_modified(SystemTime::now()).unwrap();
+        let r = run_command("fd --changed-within=1d old", Some(&cwd), None).await.unwrap();
+        assert_eq!(r.stdout.trim(), "old.txt");
+        assert!(fd_changed_within("2024-02-29").is_ok());
+        for bad in ["2023-02-29", "yesterday", "1", "18446744073709551615w"] {
+            assert!(fd_changed_within(bad).is_err());
+        }
+        drop(old);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn grep_missing_file_exits_2_like_rg() {
         let dir = temp_dir("missing");
         std::fs::write(dir.join("f.txt"), "pat\n").unwrap();
@@ -3149,6 +3752,66 @@ mod tests {
         }
         let r_q = run_command("grep -q pat f.txt missing.txt", Some(&cwd), None).await.unwrap();
         assert_eq!(r_q.exit_code, 0, "-q with a match still succeeds: {}", r_q.stderr);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rg_line_regexp_requires_the_whole_line() {
+        let dir = temp_dir("line_regexp");
+        std::fs::write(dir.join("f.txt"), "foo\nfoobar\n foo \nbar\n").unwrap();
+        std::fs::write(dir.join("lit.txt"), "a.b\naxb\n").unwrap();
+        std::fs::write(dir.join("crlf.txt"), "foo\r\nfoobar\r\nbar\r\n").unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+
+        let r = run_command("rg -N -x foo f.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        assert_eq!(r.stdout, "foo\n");
+
+        let r_long = run_command("rg -N --line-regexp foo f.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_long.exit_code, 0, "{}", r_long.stderr);
+        assert_eq!(r_long.stdout, "foo\n");
+
+        let r_alt = run_command("rg -N -x 'foo|bar' f.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_alt.stdout, "foo\nbar\n", "{}", r_alt.stderr);
+
+        let r_miss = run_command("rg -N -x nope f.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_miss.exit_code, 1);
+        assert!(r_miss.stdout.is_empty(), "{}", r_miss.stdout);
+
+        let r_fixed = run_command("rg -N -x -F 'a.b' lit.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_fixed.exit_code, 0, "{}", r_fixed.stderr);
+        assert_eq!(r_fixed.stdout, "a.b\n", "-x applies to fixed strings too");
+
+        // CRLF line endings must not defeat whole-line matching in either mode.
+        let r_crlf = run_command("rg -N -x foo crlf.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_crlf.exit_code, 0, "{}", r_crlf.stderr);
+        assert_eq!(r_crlf.stdout, "foo\n", "-x handles CRLF regex lines");
+        let r_crlf_fixed = run_command("rg -N -x -F foo crlf.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_crlf_fixed.exit_code, 0, "{}", r_crlf_fixed.stderr);
+        assert_eq!(r_crlf_fixed.stdout, "foo\n", "-x handles CRLF fixed-string lines");
+        let r_crlf_counts =
+            run_command("rg -N -x --counts -e foo crlf.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_crlf_counts.exit_code, 0, "{}", r_crlf_counts.stderr);
+        assert_eq!(r_crlf_counts.stdout, "foo\t1\n", "-x --counts handles CRLF lines");
+
+        let r_i = run_command("rg -N -x -i FOO f.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_i.stdout, "foo\n", "{}", r_i.stderr);
+
+        let r_v = run_command("rg -N -x -v foo f.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_v.stdout, "foobar\n foo \nbar\n", "{}", r_v.stderr);
+
+        // Per-pattern counts use the same whole-line matcher.
+        let r_counts =
+            run_command("rg -N -x --counts -e foo -e bar f.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_counts.exit_code, 0, "{}", r_counts.stderr);
+        assert_eq!(r_counts.stdout, "foo\t1\nbar\t1\n");
+
+        // Piped stdin search honors -x as well.
+        let r_in = run_command("echo foo | rg -x foo", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_in.exit_code, 0, "{}", r_in.stderr);
+        assert_eq!(r_in.stdout.trim_end(), "foo");
+        let r_in_miss = run_command("echo foobar | rg -x foo", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_in_miss.exit_code, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3176,6 +3839,70 @@ mod tests {
         assert_eq!(r_dir.stdout.trim(), "sub", "{}", r_dir.stdout);
         let r_pat = run_command("fd '^c'", Some(&cwd), None).await.unwrap();
         assert_eq!(r_pat.stdout.trim(), "c.txt", "{}", r_pat.stdout);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn find_size_predicate_rounds_up_to_whole_units() {
+        let dir = temp_dir("find_size");
+        std::fs::write(dir.join("empty.txt"), "").unwrap();
+        std::fs::write(dir.join("one.txt"), "x").unwrap();
+        std::fs::write(dir.join("block.txt"), vec![b'x'; 512]).unwrap();
+        std::fs::write(dir.join("two_k.txt"), vec![b'x'; 2048]).unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+
+        async fn names(cmd: &str, cwd: &str) -> Vec<String> {
+            let r = run_command(cmd, Some(cwd), None).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd}: {}", r.stderr);
+            let mut v: Vec<String> = r.stdout.lines().map(str::to_string).collect();
+            v.sort();
+            v
+        }
+
+        // GNU find rounds up: a 1-byte file is already 1 unit of 1k.
+        assert_eq!(
+            names("find . -type f -size +1k", &cwd).await,
+            vec!["two_k.txt"]
+        );
+        assert_eq!(
+            names("find . -type f -size -1k", &cwd).await,
+            vec!["empty.txt"]
+        );
+        assert_eq!(
+            names("find . -type f -size 1k", &cwd).await,
+            vec!["block.txt", "one.txt"]
+        );
+        // Explicit byte and default 512-byte block units.
+        assert_eq!(
+            names("find . -type f -size 512c", &cwd).await,
+            vec!["block.txt"]
+        );
+        assert_eq!(
+            names("find . -type f -size 1", &cwd).await,
+            vec!["block.txt", "one.txt"]
+        );
+        // Negation applies to the next predicate only.
+        assert_eq!(
+            names("find . -type f ! -size +0c", &cwd).await,
+            vec!["empty.txt"]
+        );
+
+        let bad = run_command("find . -size nope", Some(&cwd), None).await.unwrap();
+        assert_eq!(bad.exit_code, 2, "{}", bad.stderr);
+        assert!(bad.stderr.contains("invalid -size"), "{}", bad.stderr);
+
+        // Under --root the built-in still handles -size (no external fallback).
+        let rooted = crate::shell::run_command_with_root(
+            "find . -type f -size +1k",
+            Some(&cwd),
+            None,
+            Some(&dir),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rooted.exit_code, 0, "{}", rooted.stderr);
+        assert_eq!(rooted.stdout.trim(), "two_k.txt", "{}", rooted.stdout);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
