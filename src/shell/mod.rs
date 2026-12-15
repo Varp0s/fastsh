@@ -3331,6 +3331,8 @@ mod tests {
         assert_eq!(r_fenced.exit_code, 2);
         assert!(!r_fenced.used_external);
         assert!(r_fenced.stderr.contains("unsupported flag '--pcre2'"), "{}", r_fenced.stderr);
+        assert!(r_fenced.stderr.contains("fallback disabled by --root"));
+        assert!(!r_fenced.stderr.contains(&cwd));
 
         // 5. Missing external binary (`PATH=""`) preserves clear exit 2 unsupported flag error
         let r_no_path = run_command("PATH=\"\" rg --pcre2 hello sample.txt", Some(&cwd), None)
@@ -3338,6 +3340,12 @@ mod tests {
             .unwrap();
         assert_eq!(r_no_path.exit_code, 2);
         assert!(r_no_path.stderr.contains("unsupported flag '--pcre2'"), "{}", r_no_path.stderr);
+        assert!(r_no_path.stderr.contains("no host executable found on PATH"));
+        assert!(!r_no_path.stderr.contains(&cwd));
+        let pipe = run_command_with_root("echo '{}' | jq '@csv'", Some(&cwd), None, Some(&base))
+            .await.unwrap();
+        assert_eq!(pipe.exit_code, 3);
+        assert!(pipe.stderr.contains("fallback disabled by --root"));
 
         // 6. Direct Windows System32 trap (`sort --gnu-only-flag` with no Git sort on PATH) never spawns System32\sort.exe
         assert!(exec::is_windows_inbox_trap(std::path::Path::new(

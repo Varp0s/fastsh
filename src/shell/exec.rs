@@ -1238,23 +1238,27 @@ fn resolve_safe_external_fallback(
     cwd: &Path,
     env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
-) -> Option<PathBuf> {
-    if !is_unsupported_flag_fallback_allowed(name, ctx) {
-        return None;
+) -> Result<PathBuf, &'static str> {
+    if ctx.root.is_some() {
+        return Err("external fallback disabled by --root");
     }
-    let exe = runner_win::resolve_executable(OsStr::new(name), cwd, env).ok()?;
+    if !is_unsupported_flag_fallback_allowed(name, ctx) {
+        return Err("external fallback unavailable for this command");
+    }
+    let exe = runner_win::resolve_executable(OsStr::new(name), cwd, env)
+        .map_err(|_| "no host executable found on PATH")?;
     if is_windows_inbox_trap(&exe) {
-        return None;
+        return Err("external fallback blocked for a Windows system executable");
     }
     if let Ok(self_exe) = std::env::current_exe() {
         if exe
             .to_string_lossy()
             .eq_ignore_ascii_case(&self_exe.to_string_lossy())
         {
-            return None;
+            return Err("external fallback would invoke fastsh itself");
         }
     }
-    Some(exe)
+    Ok(exe)
 }
 
 impl ShellCommand for OptOutBuiltinCommand {
@@ -1270,37 +1274,31 @@ impl ShellCommand for OptOutBuiltinCommand {
         } else {
             let arg_strs = arg_strings(&context.args);
             if let Some(reason) = check_unsupported_flag_for_fallback(self.spec.name, &arg_strs) {
-                if resolve_safe_external_fallback(
-                    self.spec.name,
-                    context.state.cwd(),
-                    context.state.env_vars(),
-                    &self.ctx,
-                )
-                .is_some()
-                {
-                    let fallback_msg = format!(
-                        "[fastsh: {reason} — falling back to external '{}']",
-                        self.spec.name
-                    );
-                    let mut fallback_stderr = context.stderr.clone();
-                    let command_name = self.spec.name.to_string();
-                    let ctx = self.ctx.clone();
-                    let deadline = self.deadline;
-                    return async move {
-                        let _ = tokio::task::spawn_blocking(move || {
-                            let _ = fallback_stderr.write_line(&fallback_msg);
-                        })
-                        .await;
-                        ExternalWinCommand {
-                            command_name,
-                            ctx,
-                            deadline,
-                        }
-                        .execute(context)
-                        .await
+                let name = self.spec.name;
+                let cwd = context.state.cwd().clone();
+                let env = context.state.env_vars().clone();
+                let ctx = self.ctx.clone();
+                let deadline = self.deadline;
+                let builtin = self.builtin.clone();
+                return async move {
+                    let probe_ctx = ctx.clone();
+                    let probe = tokio::task::spawn_blocking(move || {
+                        resolve_safe_external_fallback(name, &cwd, &env, &probe_ctx)
+                    }).await.unwrap_or(Err("external lookup failed"));
+                    if let Err(why) = probe {
+                        let stderr = context.stderr.clone();
+                        let result = builtin.execute(context).await;
+                        let msg = format!("[fastsh: {name}: {why}]\n");
+                        write_pipes_async(ShellPipeWriter::null(), stderr, Vec::new(), msg.into_bytes()).await;
+                        return result;
                     }
-                    .boxed_local();
-                }
+                    let fallback_msg = format!(
+                        "[fastsh: {reason} — falling back to external '{name}']\n"
+                    );
+                    write_pipes_async(ShellPipeWriter::null(), context.stderr.clone(), Vec::new(), fallback_msg.into_bytes()).await;
+                    ExternalWinCommand { command_name: name.to_string(), ctx, deadline }
+                        .execute(context).await
+                }.boxed_local();
             }
             self.builtin.execute(context)
         }
@@ -5055,7 +5053,7 @@ async fn try_direct_builtin(
     if !spec.needs_process_env && is_unsupported_flag_fallback_allowed(&lower, &ctx) {
         if let Some(reason) = check_unsupported_flag_for_fallback(&lower, &args) {
             let proc_env = runner_win::cached_process_env();
-            if let Some(exe) = resolve_safe_external_fallback(&lower, cwd, &proc_env, &ctx) {
+            if let Ok(exe) = resolve_safe_external_fallback(&lower, cwd, &proc_env, &ctx) {
                 pre_fallback = Some(
                     run_direct_external_fallback(
                         &lower,
@@ -5071,6 +5069,9 @@ async fn try_direct_builtin(
                     )
                     .await?,
                 );
+            } else {
+                // Preserve the actual lookup reason in dispatch_subcommand.
+                direct_env = proc_env;
             }
         }
     }
@@ -5153,7 +5154,7 @@ async fn try_direct_builtin(
         && is_unsupported_flag_fallback_allowed(&lower, &ctx)
     {
         let proc_env = runner_win::cached_process_env();
-        if let Some(exe) = resolve_safe_external_fallback(&lower, cwd, &proc_env, &ctx) {
+        if let Ok(exe) = resolve_safe_external_fallback(&lower, cwd, &proc_env, &ctx) {
             let reason = stderr.lines().next().unwrap_or("unsupported flag").trim().to_string();
             (exit_code, stdout, stderr) = run_direct_external_fallback(
                 &lower, exe, args, &reason, cwd, proc_env, &ctx, start, timeout_ms, cancel,
@@ -5912,11 +5913,14 @@ pub(crate) fn dispatch_subcommand(
     let lower = cmd_name.to_ascii_lowercase();
     if let Some(spec) = BUILTIN_REGISTRY.iter().find(|b| b.name == lower) {
         if !is_builtin_opted_out_env(spec, Some(env), ctx.root.is_some()) {
-            let fallback_ext = check_unsupported_flag_for_fallback(&lower, args)
-                .filter(|_| resolve_safe_external_fallback(&lower, cwd, env, ctx).is_some());
-            if fallback_ext.is_none() {
-                if let Some(dispatch) = spec.direct_dispatch {
-                    let (c, o, e) = dispatch(&lower, args, cwd, env, ctx, stdin_opt);
+            if let Some(dispatch) = spec.direct_dispatch {
+                let probe = check_unsupported_flag_for_fallback(&lower, args)
+                    .map(|_| resolve_safe_external_fallback(&lower, cwd, env, ctx));
+                if !matches!(probe, Some(Ok(_))) {
+                    let (c, o, mut e) = dispatch(&lower, args, cwd, env, ctx, stdin_opt);
+                    if let Some(Err(why)) = probe {
+                        e.push_str(&format!("[fastsh: {lower}: {why}]\n"));
+                    }
                     return (c, o, e, false);
                 }
             }
