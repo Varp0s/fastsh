@@ -618,6 +618,7 @@ enum JqExpr {
     Pipe(Box<JqExpr>, Box<JqExpr>),
     Comma(Box<JqExpr>, Box<JqExpr>),
     Field(String, bool),
+    Delete(Vec<Value>),
     Index(Box<JqExpr>, bool),
     /// `target[key]` or `target."k_\(.id)"`: evaluates both `target` and `key` against the same input.
     Lookup(Box<(JqExpr, JqExpr)>, bool),
@@ -654,6 +655,7 @@ impl Drop for JqExpr {
                 | JqExpr::Literal(_)
                 | JqExpr::Var(_)
                 | JqExpr::Field(_, _)
+                | JqExpr::Delete(_)
                 | JqExpr::Iter(_) => {}
                 JqExpr::Pipe(a, b) | JqExpr::Comma(a, b) | JqExpr::BinOp(_, a, b) => {
                     stack.push(std::mem::replace(a.as_mut(), JqExpr::Empty));
@@ -1424,11 +1426,16 @@ impl JqParser {
                     Ok((JqExpr::Builtin(name, None), 1))
                 }
             }
-            "select" | "map" | "map_values" | "sort_by" | "group_by" | "has" | "contains"
+            "del" | "select" | "map" | "map_values" | "sort_by" | "group_by" | "has" | "contains"
             | "startswith" | "endswith" | "test" | "split" | "join" | "ltrimstr" | "rtrimstr" => {
                 self.expect(&JqTokKind::LParen, &format!("jq: '{name}' requires '(...)' argument"))?;
                 let (arg, arg_h) = self.parse_expr(0, true, depth + 1)?;
                 self.expect(&JqTokKind::RParen, &format!("jq: unmatched '(' in '{name}'"))?;
+                if name == "del" {
+                    let mut path = Vec::new();
+                    collect_delete_path(&arg, &mut path)?;
+                    return Ok((JqExpr::Delete(path), 1));
+                }
                 Ok((
                     JqExpr::Builtin(name, Some(Box::new(arg))),
                     Self::check_height(1 + arg_h)?,
@@ -1604,6 +1611,33 @@ impl JqParser {
         }
         Ok((expr, expr_h))
     }
+}
+
+// Reject dynamic paths at parse time so the host jq can still handle them.
+fn collect_delete_path(expr: &JqExpr, path: &mut Vec<Value>) -> Result<(), JqParseError> {
+    let unsupported = || JqParseError::Unsupported("del with a non-literal path");
+    let index = match expr {
+        JqExpr::Field(name, false) => {
+            path.push(Value::String(name.clone()));
+            return Ok(());
+        }
+        JqExpr::Pipe(left, right) => {
+            collect_delete_path(left, path)?;
+            return collect_delete_path(right, path);
+        }
+        JqExpr::Index(key, false) => key.as_ref(),
+        JqExpr::Lookup(pair, false) => {
+            collect_delete_path(&pair.0, path)?;
+            &pair.1
+        }
+        _ => return Err(unsupported()),
+    };
+    match index {
+        JqExpr::Literal(Value::String(s)) => path.push(Value::String(s.clone())),
+        JqExpr::Literal(Value::Number(n)) if n.is_i64() => path.push(Value::Number(n.clone())),
+        _ => return Err(unsupported()),
+    }
+    Ok(())
 }
 
 fn parse_jq_expr(raw: &str) -> Result<JqExpr, JqParseError> {
@@ -1956,6 +1990,7 @@ fn validate_jq_vars(expr: &JqExpr, vars: &HashMap<String, Value>) -> Result<(), 
             | JqExpr::Empty
             | JqExpr::Literal(_)
             | JqExpr::Field(_, _)
+            | JqExpr::Delete(_)
             | JqExpr::Iter(_) => {}
             JqExpr::Pipe(a, b) | JqExpr::Comma(a, b) | JqExpr::BinOp(_, a, b) => {
                 stack.push(b);
@@ -2018,6 +2053,41 @@ fn eval_jq_with_vars(
     eval_jq_depth(expr, input, 0, vars, abort)
 }
 
+fn jq_delete(mut target: &mut Value, path: &[Value]) -> Result<(), String> {
+    for (i, key) in path.iter().enumerate() {
+        let last = i + 1 == path.len();
+        match (target, key) {
+            (Value::Null, _) => break,
+            (Value::Object(map), Value::String(name)) => {
+                let Some(pos) = map.entries.iter().position(|(k, _)| k == name) else {
+                    break;
+                };
+                if last {
+                    map.entries.remove(pos);
+                    map.index = None;
+                    map.ensure_index();
+                    break;
+                }
+                target = &mut map.entries[pos].1;
+            }
+            (Value::Array(items), Value::Number(n)) => {
+                let idx = n.as_i64().unwrap();
+                let pos = if idx < 0 { items.len() as i64 + idx } else { idx } as usize;
+                if pos >= items.len() {
+                    break;
+                }
+                if last {
+                    items.remove(pos);
+                    break;
+                }
+                target = &mut items[pos];
+            }
+            (value, _) => return Err(format!("jq: cannot index {} with {}", jq_type_name(value), jq_type_name(key))),
+        }
+    }
+    Ok(())
+}
+
 fn jq_index_into(
     target: &Value,
     key: &Value,
@@ -2071,6 +2141,11 @@ fn eval_jq_depth(
     }
     match expr {
         JqExpr::Identity => Ok(vec![input.clone()]),
+        JqExpr::Delete(path) => {
+            let mut result = input.clone();
+            jq_delete(&mut result, path)?;
+            Ok(vec![result])
+        }
         JqExpr::Empty => Ok(Vec::new()),
         JqExpr::Literal(v) => Ok(vec![v.clone()]),
         JqExpr::StrInterp(parts) => {
@@ -4081,6 +4156,21 @@ mod tests {
         ];
         for args in supported {
             assert_eq!(reason(args), None, "args {args:?}");
+        }
+    }
+
+    #[test]
+    fn jq_del_handles_literal_paths_without_accepting_dynamic_filters() {
+        let doc: Value = serde_json::json!({"a":[{"k":1,"v":2},3],"b":4}).into();
+        let eval = |f| eval_jq(&parse_jq_expr(f).unwrap(), &doc, &AtomicBool::new(false));
+        assert_eq!(eval("del(.a)").unwrap(), vec![serde_json::json!({"b":4})]);
+        assert_eq!(eval(r#"del(.a[0]["k"]) | .a[0]"#).unwrap(), vec![serde_json::json!({"v":2})]);
+        assert_eq!(eval("del(.a[0].v) | .a[0]").unwrap(), vec![serde_json::json!({"k":1})]);
+        assert_eq!(eval(".a | del(.[-1])").unwrap(), vec![serde_json::json!([{"k":1,"v":2}])]);
+        assert_eq!(eval("del(.missing.x) | del(.a[9])").unwrap(), vec![doc.clone()]);
+        assert!(eval("del(.b.x)").is_err());
+        for f in ["del(.a[])", "del(.a,.b)", "del(.a[.b])", "del(.a[0:1])"] {
+            assert!(jq_unsupported_filter_reason(&[f.into()]).is_some(), "{f}");
         }
     }
 
