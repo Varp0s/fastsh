@@ -1492,6 +1492,7 @@ fn is_in_process_builtin_op(verb: &str) -> bool {
     matches!(
         verb,
         ":" | "awk"
+            | "base64"
             | "basename"
             | "cat"
             | "cd"
@@ -1529,6 +1530,7 @@ fn is_in_process_builtin_op(verb: &str) -> bool {
             | "rg"
             | "rm"
             | "sed"
+            | "seq"
             | "set"
             | "sha1sum"
             | "sha256sum"
@@ -1539,6 +1541,7 @@ fn is_in_process_builtin_op(verb: &str) -> bool {
             | "slice"
             | "sort"
             | "stat"
+            | "tac"
             | "tail"
             | "tee"
             | "test"

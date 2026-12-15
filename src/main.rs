@@ -2,6 +2,7 @@ mod agents;
 mod args;
 mod atomic_fs;
 mod builtins_code;
+mod builtins_small;
 mod builtins_text;
 mod diff;
 mod digest;

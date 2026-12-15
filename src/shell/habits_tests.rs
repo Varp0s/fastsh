@@ -174,3 +174,30 @@ async fn heredocs_feed_stdin_for_quoted_unquoted_and_tab_stripped_forms() {
     }
     let _ = fs::remove_dir_all(d);
 }
+
+#[tokio::test]
+async fn seq_tac_and_base64_work_in_pipelines_and_respect_the_root_fence() {
+    let d = tmp("small");
+    fs::create_dir_all(d.join("jail")).unwrap();
+    fs::write(d.join("secret.txt"), "top\n").unwrap();
+    fs::write(d.join("jail/in.txt"), "a\nb\nc\n").unwrap();
+    for (cmd, want) in [
+        ("seq 3", "1\n2\n3\n"),
+        ("seq 2 2 6 | tac", "6\n4\n2\n"),
+        ("seq -s, 3", "1,2,3\n"),
+        ("tac jail/in.txt", "c\nb\na\n"),
+        ("printf hello | base64", "aGVsbG8=\n"),
+        ("printf hello | base64 | base64 -d", "hello"),
+        ("base64 -w0 jail/in.txt", "YQpiCmMK"),
+    ] {
+        let (o, e, c) = run(&d, cmd).await;
+        assert_eq!((o.as_str(), c), (want, 0), "{cmd}: {e}");
+    }
+    let jail = d.join("jail");
+    for cmd in ["tac ../secret.txt", "base64 ../secret.txt"] {
+        let r = run_command_with_root(cmd, Some(&jail.to_string_lossy()), Some(5_000), Some(&jail)).await.unwrap();
+        assert_ne!(r.exit_code, 0, "{cmd}");
+        assert!(r.stderr.contains("blocked by --root") && !r.stdout.contains("top"), "{cmd}: {}", r.stderr);
+    }
+    let _ = fs::remove_dir_all(d);
+}

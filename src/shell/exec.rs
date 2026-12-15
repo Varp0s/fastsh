@@ -60,6 +60,7 @@ use super::preprocess::{
     ARITH_EXEC_INTERNAL, HEREDOC_UNSUPPORTED_MSG, DYN_EXEC_INTERNAL, MAX_SHELL_NEST_DEPTH, MULTI_REDIR_INTERNAL,
     PARAM_EXEC_INTERNAL, WORD_EXEC_INTERNAL, WORD_SETVAR_INTERNAL,
 };
+use crate::builtins_small::{run_small_sync, SmallCommand, SmallKind};
 use super::search::{
     run_fd_sync, run_find_sync, run_search_sync, run_tree_sync, FdCommand, FindCommand, SearchCommand, TreeCommand,
 };
@@ -914,6 +915,22 @@ fn d_timeout(
     })
 }
 
+fn d_small(
+    n: &str,
+    args: &[String],
+    cwd: &Path,
+    _env: &HashMap<OsString, OsString>,
+    ctx: &ExecCtx,
+    stdin: Option<ShellPipeReader>,
+) -> (i32, String, String) {
+    let kind = match n {
+        "seq" => SmallKind::Seq,
+        "tac" => SmallKind::Tac,
+        _ => SmallKind::Base64,
+    };
+    run_with_captured_pipes(ctx, stdin, |st, out, err| run_small_sync(kind, args, cwd, ctx, st, out, err))
+}
+
 fn d_fetch(
     _n: &str,
     args: &[String],
@@ -1015,6 +1032,9 @@ static BUILTIN_REGISTRY: &[BuiltinSpec] = &[
     BuiltinSpec::full("printenv", Some(|c, _, _| Some(Rc::new(PrintenvCommand { ctx: c.clone() }))), d_printenv, DirectTier::Instant, false, false).with_env(),
     BuiltinSpec::full("time", Some(|c, _, _| Some(Rc::new(TimeCommand { ctx: c.clone() }))), d_time, DirectTier::Fast, false, false).with_env(),
     BuiltinSpec::full("timeout", Some(|c, _, _| Some(Rc::new(TimeoutCommand { ctx: c.clone() }))), d_timeout, DirectTier::Fast, false, false).with_env(),
+    BuiltinSpec::full("seq", Some(|c, _, _| Some(Rc::new(SmallCommand { ctx: c.clone(), kind: SmallKind::Seq }))), d_small, DirectTier::Fast, false, false),
+    BuiltinSpec::full("tac", Some(|c, _, _| Some(Rc::new(SmallCommand { ctx: c.clone(), kind: SmallKind::Tac }))), d_small, DirectTier::Fast, false, false),
+    BuiltinSpec::full("base64", Some(|c, _, _| Some(Rc::new(SmallCommand { ctx: c.clone(), kind: SmallKind::Base64 }))), d_small, DirectTier::Fast, false, false),
     BuiltinSpec::full("fold", Some(|c, _, _| Some(Rc::new(FoldCommand { ctx: c.clone() }))), d_fold, DirectTier::Fast, false, false),
     BuiltinSpec::full("compact", Some(|c, _, _| Some(Rc::new(CompactCommand { ctx: c.clone() }))), d_compact, DirectTier::Fast, false, false),
     BuiltinSpec::full("awk", Some(|c, _, _| Some(Rc::new(AwkCommand { ctx: c.clone() }))), d_awk, DirectTier::Fast, false, false),
