@@ -1046,8 +1046,9 @@ pub const AGENTS: &[AgentSpec] = &[
             rel_path: &["hooks.json"],
         }),
     },
-    // 24. Crush (Charm). Legacy `crush.json` is still merged with `crushrc`; docs:
-    // https://crush.charm.land/configuration (global dir `%USERPROFILE%\.config\crush`, XDG honored).
+    // 24. Crush (Charm). Legacy `crush.json` is still merged with `crushrc`. Global path per
+    // charmbracelet/crush `internal/config/load.go` `GlobalConfig()`: `$XDG_CONFIG_HOME` or
+    // `%USERPROFILE%\.config`, then `crush\crush.json`.
     AgentSpec {
         id: "crush",
         display_name: "Crush",
