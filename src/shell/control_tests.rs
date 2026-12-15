@@ -382,3 +382,90 @@ async fn names_that_collide_with_the_environment_are_refused() {
     }
     let _ = fs::remove_dir_all(d);
 }
+
+#[tokio::test]
+async fn case_matches_glob_patterns_alternatives_and_quoted_text() {
+    let d = tmp("case");
+    check(
+        &d,
+        &[
+            ("case foo in f*) echo glob;; bar) echo no;; esac", "glob\n", 0),
+            ("x=hello; case $x in h*|j*) echo hj;; *) echo other;; esac", "hj\n", 0),
+            ("x=zzz; case $x in h*|j*) echo hj;; *) echo other;; esac", "other\n", 0),
+            ("case 'a b' in 'a b') echo exact;; esac", "exact\n", 0),
+            ("x='a b'; case $x in a) echo split;; 'a b') echo whole;; esac", "whole\n", 0),
+            ("case '*' in '*') echo literal-star;; esac", "literal-star\n", 0),
+            ("case abc in '*') echo wrong;; *) echo right;; esac", "right\n", 0),
+            ("case Z in [a-z]) echo lower;; [A-Z]) echo upper;; esac", "upper\n", 0),
+            ("case 7 in [!0-6]) echo high;; esac", "high\n", 0),
+            ("case a/b in *) echo any;; esac", "any\n", 0),
+            ("case x in a) echo a;; esac; echo st=$?", "st=0\n", 0),
+            ("case q in a|b) :;; q) false;; esac; echo st=$?", "st=1\n", 0),
+            ("case $unset in '') echo empty;; esac", "empty\n", 0),
+            ("case x in a) echo a\necho multi\n;;\nx) echo y\nesac", "y\n", 0),
+            ("case x in (x) echo paren;; esac", "paren\n", 0),
+            ("x=1; case 1 in 1) x=2; y=3;; esac; echo $x $y", "2 3\n", 0),
+            ("for f in a.txt b.log c.txt; do case $f in *.txt) echo txt:$f;; *.log) echo log:$f;; esac; done", "txt:a.txt\nlog:b.log\ntxt:c.txt\n", 0),
+            ("for i in a b; do case $i in a) continue;; esac; echo $i; done", "b\n", 0),
+            ("for i in a b; do case $i in a) break;; esac; echo $i; done; echo end", "end\n", 0),
+            ("case x in x) exit 6;; esac; echo no", "", 6),
+            ("case x in x) echo hit;; esac | tr h H", "Hit\n", 0),
+        ],
+    )
+    .await;
+    for (cmd, needle) in [
+        ("case x in [[:alpha:]]) echo a;; esac", "character class"),
+        ("case x in a$y) echo a;; esac", "expansion"),
+        ("case x in @(a|b)) echo a;; esac", "extended globs"),
+        ("case x in a) echo a", "esac"),
+    ] {
+        let (_, e, c) = run_any(&d, cmd).await;
+        assert!(c != 0 && e.contains("shell parse error") && e.contains(needle), "{cmd}: {e}");
+    }
+    let _ = fs::remove_dir_all(d);
+}
+
+#[tokio::test]
+async fn double_bracket_maps_onto_plain_tests_or_fails_loudly() {
+    let d = tmp("dbracket");
+    fs::write(d.join("here.txt"), "x").unwrap();
+    check(
+        &d,
+        &[
+            ("if [[ -f here.txt ]]; then echo yes; fi", "yes\n", 0),
+            ("[[ -f nope.txt ]] || echo missing", "missing\n", 0),
+            ("x=abc; [[ $x == abc ]] && echo eq", "eq\n", 0),
+            ("x='a b'; [[ $x == 'a b' ]] && echo eq-space", "eq-space\n", 0),
+            ("x=; [[ -z $x ]] && echo empty; [[ -n $x ]] || echo not-n", "empty\nnot-n\n", 0),
+            ("[[ -f here.txt && -d . ]] && echo both", "both\n", 0),
+            ("[[ -f nope.txt || -d . ]] && echo either", "either\n", 0),
+            ("n=5; [[ $n -gt 3 ]] && echo gt; [[ $n -lt 3 ]] || echo not-lt", "gt\nnot-lt\n", 0),
+            ("[[ ! -e nope.txt ]] && echo gone", "gone\n", 0),
+            ("x=hi; [[ $x ]] && echo set", "set\n", 0),
+            ("x=hi; [[ $x != other ]] && echo ne", "ne\n", 0),
+            // an unquoted variable never splits or globs inside [[ ]]
+            ("x='a b'; [[ -n $x ]] && echo one-word", "one-word\n", 0),
+            ("x='*'; [[ $x == '*' ]] && echo star", "star\n", 0),
+            ("false || [[ -f here.txt && -d . ]] && echo prec", "prec\n", 0),
+            ("[[ -f nope.txt && -d . ]]; echo st=$?", "st=1\n", 0),
+            ("for f in here.txt nope.txt; do [[ -f $f ]] && echo have $f || echo miss $f; done", "have here.txt\nmiss nope.txt\n", 0),
+            ("while [[ ${n:-0} -lt 3 ]]; do n=$(( ${n:-0} + 1 )); done; echo $n", "3\n", 0),
+            ("echo [[ not a test ]]", "[[ not a test ]]\n", 0),
+        ],
+    )
+    .await;
+    for (cmd, needle) in [
+        ("[[ abc =~ b ]]", "regex"),
+        ("x=abc; [[ $x == a* ]]", "glob pattern"),
+        ("x=abc; [[ $x == $x ]]", "glob pattern"),
+        ("[[ -f a && -d b || -e c ]]", "mixing"),
+        ("[[ ( -f a ) ]]", "parentheses"),
+        ("[[ a < b ]]", "not supported"),
+        ("[[ -v x ]]", "not supported"),
+        ("[[ -f a", "[["),
+    ] {
+        let (_, e, c) = run_any(&d, cmd).await;
+        assert!(c != 0 && e.contains("shell parse error") && e.contains(needle), "{cmd}: {e}");
+    }
+    let _ = fs::remove_dir_all(d);
+}

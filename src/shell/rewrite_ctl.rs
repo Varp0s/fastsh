@@ -12,16 +12,17 @@ pub(super) const FOR_CMD: &str = "__fastsh_for";
 pub(super) const WHILE_CMD: &str = "__fastsh_while";
 pub(super) const UNTIL_CMD: &str = "__fastsh_until";
 pub(super) const IF_CMD: &str = "__fastsh_if";
+pub(super) const CASE_CMD: &str = "__fastsh_case";
 /// Appended to every prepared body; captures the final shell state of a nested run.
 pub(super) const END_CMD: &str = "__fastsh_ctl_end";
 
 /// Deepest nesting of constructs and `$(...)` the rewrite and the executor accept.
 pub(super) const MAX_CTL_DEPTH: usize = 8;
 
-pub(super) const CTL_HINT: &str = "Hint: supported: `for NAME in WORDS`, `while`, `until`, `if/elif/else`, `break`, `continue`, `read`; not supported: `case`, `[[ ]]`, `select`, shell functions, C-style `for ((...))`, `for NAME; do`. Fan out independent work with `run_batch`.";
+pub(super) const CTL_HINT: &str = "Hint: supported: `for NAME in WORDS`, `while`, `until`, `if/elif/else`, `case` (glob patterns), `[[ ]]` (plain `[ ]` tests), `break`, `continue`, `read`; not supported: `select`, shell functions, C-style `for ((...))`, `for NAME; do`, `[[ =~ ]]`/pattern `==`. Fan out independent work with `run_batch`.";
 
 pub(super) fn is_control_name(name: &str) -> bool {
-    matches!(name, FOR_CMD | WHILE_CMD | UNTIL_CMD | IF_CMD)
+    matches!(name, FOR_CMD | WHILE_CMD | UNTIL_CMD | IF_CMD | CASE_CMD)
 }
 
 /// Single-quotes `s` so it round-trips exactly through the shell parser.
@@ -321,6 +322,9 @@ impl<'a> Rw<'a> {
                     restore_after_redirect = None;
                     trail = Trail::Sep;
                 }
+                b';' if b.get(i + 1) == Some(&b';') && terms.contains(&";;") => {
+                    return Ok(ListEnd { kw: Some(";;"), at: i, out, span: (first.unwrap_or(start), last_end) });
+                }
                 b';' => {
                     let l = if matches!(b.get(i + 1), Some(b';' | b'&')) { 2 } else { 1 };
                     out.push_str(&s[i..i + l]);
@@ -413,6 +417,7 @@ impl<'a> Rw<'a> {
                         if let Some(&t) = terms.iter().find(|t| **t == raw) {
                             match trail {
                                 Trail::Sep => {}
+                                Trail::None if t == "esac" => {}
                                 Trail::None => return syn(format!("empty command list before `{t}`")),
                                 _ => return syn(format!("syntax error near unexpected `{t}`")),
                             }
@@ -432,10 +437,18 @@ impl<'a> Rw<'a> {
                             "then" | "do" | "done" | "fi" | "elif" | "else" | "esac" => {
                                 return syn(format!("syntax error near unexpected `{raw}`"));
                             }
-                            "case" => return syn("`case ... esac` is not supported"),
+                            "case" | "[[" => {
+                                let (repl, next) = if raw == "case" { self.parse_case(i)? } else { self.parse_dbracket(i)? };
+                                out.push_str(&repl);
+                                self.changed = true;
+                                content!(i, next);
+                                in_compound = raw == "case";
+                                cmd_pos = false;
+                                i = next;
+                                continue;
+                            }
                             "select" => return syn("`select` is not supported"),
                             "function" => return syn("shell functions are not supported"),
-                            "[[" => return syn("`[[ ... ]]` is not supported; use `[ ... ]` or `test`"),
                             "{" | "!" => {
                                 out.push_str(&w);
                                 content!(i, end);
@@ -509,6 +522,159 @@ impl<'a> Rw<'a> {
             return syn(format!("empty command list in `{what}`"));
         }
         Ok(self.s[le.span.0..le.span.1].to_string())
+    }
+
+    /// Text of a `case` word / `[[ ]]` operand that must not be split or globbed by the shell.
+    fn operand_text(raw: &str, emitted: &str, what: &str) -> R<String> {
+        let special = |c: &u8| matches!(c, b'$' | b'`' | b'*' | b'?' | b'[');
+        if raw.bytes().any(|c| matches!(c, b'\'' | b'"' | b'\\')) {
+            return if whole_quoted(raw) {
+                Ok(emitted.to_string())
+            } else {
+                syn(format!("mixed quoting in a {what} operand is not supported; quote the whole word"))
+            };
+        }
+        if raw.starts_with('~') {
+            return if raw.bytes().any(|c| special(&c)) {
+                syn(format!("`~` combined with expansions in a {what} operand is not supported"))
+            } else {
+                Ok(emitted.to_string())
+            };
+        }
+        if raw.bytes().any(|c| special(&c)) {
+            Ok(format!("\"{emitted}\""))
+        } else {
+            Ok(emitted.to_string())
+        }
+    }
+
+    /// `case WORD in PATTERN) LIST ;; ... esac` -> `__fastsh_case "WORD" 'PATTERN' 'LIST' ...`.
+    fn parse_case(&mut self, i: usize) -> R<(String, usize)> {
+        self.enter()?;
+        let r = self.parse_case_inner(i);
+        self.depth -= 1;
+        r
+    }
+
+    fn parse_case_inner(&mut self, i: usize) -> R<(String, usize)> {
+        let (s, b, n) = (self.s, self.b, self.b.len());
+        let mut j = self.skip_blanks(i + 4);
+        if j >= n {
+            return Err(RwErr::Eof);
+        }
+        if is_word_end(b[j]) {
+            return syn("expected a word after `case`");
+        }
+        let (w, e) = self.scan_word(j)?;
+        let word = Self::operand_text(&s[j..e], &w, "case")?;
+        j = self.expect_word(e, "in")?;
+        let mut out = format!("{CASE_CMD} {word}");
+        loop {
+            j = self.skip_seps(j);
+            if j >= n {
+                return Err(RwErr::Eof);
+            }
+            if s[j..].starts_with("esac") && b.get(j + 4).is_none_or(|&c| is_word_end(c)) {
+                return Ok((out, j + 4));
+            }
+            if b[j] == b'(' {
+                j = self.skip_blanks(j + 1);
+            }
+            let mut k = j;
+            loop {
+                match b.get(k) {
+                    None => return Err(RwErr::Eof),
+                    Some(b')') => break,
+                    Some(b'\\') => k += if k + 1 < n { 1 + self.char_len(k + 1) } else { 1 },
+                    Some(q @ (b'\'' | b'"')) => {
+                        let mut m = k + 1;
+                        while m < n && b[m] != *q {
+                            m += if *q == b'"' && b[m] == b'\\' { 2 } else { 1 };
+                        }
+                        if m >= n {
+                            return Err(RwErr::Lex);
+                        }
+                        k = m + 1;
+                    }
+                    Some(b'\n') => return syn("unterminated `case` pattern: missing `)`"),
+                    Some(b'(') => return syn("`(` inside a `case` pattern (extended globs, `$(...)`) is not supported"),
+                    Some(_) => k += self.char_len(k),
+                }
+            }
+            let pat = s[j..k].trim();
+            if pat.is_empty() {
+                return syn("empty `case` pattern");
+            }
+            super::control::check_case_pattern(pat).map_err(RwErr::Syntax)?;
+            let le = Self::eof_msg(self.scan_list(k + 1, &["esac", ";;"], false), "unterminated `case`: missing `esac`")?;
+            let body = if le.span.1 > le.span.0 { s[le.span.0..le.span.1].to_string() } else { ":".to_string() };
+            out.push(' ');
+            out.push_str(&shq(pat));
+            out.push(' ');
+            out.push_str(&shq(&body));
+            match le.kw {
+                Some(";;") => j = le.at + 2,
+                _ => return Ok((out, le.at + 4)),
+            }
+        }
+    }
+
+    /// `[[ ... ]]` -> the equivalent `[ ... ]` tests (operands quoted so nothing is split or
+    /// globbed), only for the forms that map faithfully.
+    fn parse_dbracket(&mut self, i: usize) -> R<(String, usize)> {
+        let (s, b, n) = (self.s, self.b, self.b.len());
+        let mut j = i + 2;
+        let mut segs: Vec<Vec<(String, String)>> = vec![Vec::new()];
+        let mut op: Option<&'static str> = None;
+        loop {
+            j = self.skip_blanks(j);
+            if j < n && b[j] == b'\n' {
+                j += 1;
+                continue;
+            }
+            if j >= n {
+                return Err(RwErr::Eof);
+            }
+            let this_op = match (b[j], b.get(j + 1)) {
+                (b'&', Some(b'&')) => Some("&&"),
+                (b'|', Some(b'|')) => Some("||"),
+                _ => None,
+            };
+            if let Some(o) = this_op {
+                if op.is_some_and(|p| p != o) {
+                    return syn("mixing `&&` and `||` inside one `[[ ]]` is not supported; split it into separate `[[ ]]` tests");
+                }
+                op = Some(o);
+                segs.push(Vec::new());
+                j += 2;
+                continue;
+            }
+            if matches!(b[j], b'(' | b')') {
+                return syn("grouping with parentheses inside `[[ ]]` is not supported");
+            }
+            if matches!(b[j], b'<' | b'>' | b'&' | b'|' | b';') {
+                return syn(format!("`{}` inside `[[ ]]` is not supported", b[j] as char));
+            }
+            let (w, e) = self.scan_word(j)?;
+            if &s[j..e] == "]]" {
+                j = e;
+                break;
+            }
+            if let Some(last) = segs.last_mut() {
+                last.push((s[j..e].to_string(), w));
+            }
+            j = e;
+        }
+        let mut parts = Vec::with_capacity(segs.len());
+        for seg in &segs {
+            parts.push(translate_test(seg)?);
+        }
+        let text = match (parts.len(), op) {
+            (1, _) => parts.remove(0),
+            (_, Some(o)) => format!("( {} )", parts.join(&format!(" {o} "))),
+            _ => unreachable!("several segments need an operator"),
+        };
+        Ok((text, j))
     }
 
     fn eof_msg<T>(r: R<T>, msg: &str) -> R<T> {
@@ -627,7 +793,60 @@ impl<'a> Rw<'a> {
     }
 }
 
-/// `for`/`while`/`until`/`if` at command position -> internal built-in calls. Commands without
+/// Is `raw` exactly one quoted string (`'...'` or `"..."`)?
+fn whole_quoted(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    let Some(&q) = b.first().filter(|c| matches!(c, b'\'' | b'"')) else { return false };
+    let mut k = 1;
+    while k < b.len() {
+        match b[k] {
+            c if c == q => return k == b.len() - 1,
+            b'\\' if q == b'"' => k += 2,
+            _ => k += 1,
+        }
+    }
+    false
+}
+
+/// One `&&`/`||`-free segment of a `[[ ]]` as a `[ ... ]` test.
+fn translate_test(seg: &[(String, String)]) -> R<String> {
+    let (neg, rest) = match seg.first() {
+        Some((r, _)) if r == "!" => (true, &seg[1..]),
+        _ => (false, seg),
+    };
+    let operand = |k: usize| Rw::operand_text(&rest[k].0, &rest[k].1, "[[ ]]");
+    let body = match rest.len() {
+        0 => return syn("empty test inside `[[ ]]`"),
+        1 => format!("-n {}", operand(0)?),
+        2 => {
+            let o = rest[0].0.as_str();
+            if !matches!(o, "-n" | "-z" | "-f" | "-d" | "-e" | "-s" | "-r" | "-w" | "-x" | "-L" | "-h") {
+                return syn(format!("operator `{o}` inside `[[ ]]` is not supported"));
+            }
+            format!("{o} {}", operand(1)?)
+        }
+        3 => {
+            let o = rest[1].0.as_str();
+            let mapped = match o {
+                "==" | "=" => "=",
+                "!=" => "!=",
+                "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" => o,
+                "=~" => return syn("`[[ x =~ regex ]]` is not supported; use `echo \"$x\" | grep -E regex`"),
+                _ => return syn(format!("operator `{o}` inside `[[ ]]` is not supported")),
+            };
+            let rhs = &rest[2].0;
+            let quoted = rhs.bytes().any(|c| matches!(c, b'\'' | b'"' | b'\\'));
+            if matches!(mapped, "=" | "!=") && !quoted && rhs.bytes().any(|c| matches!(c, b'$' | b'`' | b'*' | b'?' | b'[')) {
+                return syn("`[[ a == b* ]]` compares against a glob pattern; quote the right-hand side (`\"$b\"`) for a literal comparison, or use `case`");
+            }
+            format!("{} {mapped} {}", operand(0)?, operand(2)?)
+        }
+        _ => return syn("unsupported expression inside `[[ ]]`"),
+    };
+    Ok(format!("[ {}{body} ]", if neg { "! " } else { "" }))
+}
+
+/// `for`/`while`/`until`/`if`/`case`/`[[` at command position -> internal built-in calls. Commands without
 /// those words are returned untouched after one cheap byte scan.
 pub(super) fn rewrite_control_flow(cmd: &str) -> Result<Cow<'_, str>, String> {
     if !may_contain_keyword(cmd.as_bytes()) {
@@ -662,6 +881,11 @@ mod tests {
         assert_eq!(rw("for i in 1 2; do echo \"it's\"; done | sort"), "__fastsh_for 'echo \"it'\\''s\"' i 1 2 | sort");
         assert_eq!(rw("while read l; do echo $l; done < f"), "__fastsh_while 'read l' 'echo $l' < f");
         assert_eq!(rw("x=$(for i in 1; do echo $i; done)"), "x=$(__fastsh_for 'echo $i' i 1)");
+        assert_eq!(rw("case $x in a|b*) echo hi;; *) echo no;; esac"), "__fastsh_case \"$x\" 'a|b*' 'echo hi' '*' 'echo no'");
+        assert_eq!(rw("case x in a) ;; esac"), "__fastsh_case x 'a' ':'");
+        assert_eq!(rw("[[ -f $f && -d \"d\" ]] && echo ok"), "( [ -f \"$f\" ] && [ -d \"d\" ] ) && echo ok");
+        // pieces stay raw; `[[ ]]` inside them is translated when the piece is prepared
+        assert_eq!(rw("if [[ ! -z $x ]]; then :; fi"), "__fastsh_if '[[ ! -z $x ]]' ':'");
         assert_eq!(
             rw("for i in 1; do for j in 2; do echo $i$j; done; done"),
             "__fastsh_for 'for j in 2; do echo $i$j; done' i 1"
@@ -692,10 +916,17 @@ mod tests {
         let err = |s: &str| rewrite_control_flow(s).unwrap_err();
         assert!(err("for ((i=0;i<3;i++)); do echo $i; done").contains("C-style"));
         assert!(err("for x; do echo $x; done").contains("positional"));
-        assert!(err("case x in a) echo;; esac").contains("`case"));
+        assert!(err("case x in [[:alpha:]]) echo;; esac").contains("character class"));
+        assert!(err("case x in a) echo").contains("esac"));
+        assert!(err("case $x in a$y) echo;; esac").contains("expansion"));
         assert!(err("select x in a; do echo; done").contains("select"));
         assert!(err("function f { echo; }").contains("functions"));
-        assert!(err("[[ -f x ]] && echo").contains("[["));
+        assert!(err("[[ a =~ b ]]").contains("regex"));
+        assert!(err("[[ $a == b* ]]").contains("glob pattern"));
+        assert!(err("[[ -f a && -d b || -e c ]]").contains("mixing"));
+        assert!(err("[[ ( -f a ) ]]").contains("parentheses"));
+        assert!(err("[[ a < b ]]").contains("not supported"));
+        assert!(err("[[ -f x").contains("unterminated") || err("[[ -f x").contains("command list"));
         assert!(err("for i in a b; do echo $i").contains("done"));
         assert!(err("if true; then echo").contains("fi"));
         assert!(err("done").contains("unexpected"));

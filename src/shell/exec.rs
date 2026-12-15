@@ -39,7 +39,7 @@ use crate::workspace_cache;
 
 use super::rewrite_ctl::END_CMD;
 use super::control::{
-    BreakCommand, CtlEndCommand, ForCommand, IfCommand, ReadCommand, WhileCommand,
+    BreakCommand, CaseCommand, CtlEndCommand, ForCommand, IfCommand, ReadCommand, WhileCommand,
 };
 use super::fence::{
     blocked_root_err, canonicalize_clean, check_path_within_clean_root,
@@ -1110,6 +1110,7 @@ static BUILTIN_REGISTRY: &[BuiltinSpec] = &[
     BuiltinSpec::deno_only("__fastsh_while", Some(|c, i, _| Some(Rc::new(WhileCommand { ctx: c.clone(), bodies: Rc::new(i.ctl_bodies.clone()), until: false }))), false, true),
     BuiltinSpec::deno_only("__fastsh_until", Some(|c, i, _| Some(Rc::new(WhileCommand { ctx: c.clone(), bodies: Rc::new(i.ctl_bodies.clone()), until: true }))), false, true),
     BuiltinSpec::deno_only("__fastsh_if", Some(|c, i, _| Some(Rc::new(IfCommand { ctx: c.clone(), bodies: Rc::new(i.ctl_bodies.clone()) }))), false, true),
+    BuiltinSpec::deno_only("__fastsh_case", Some(|c, i, _| Some(Rc::new(CaseCommand { ctx: c.clone(), bodies: Rc::new(i.ctl_bodies.clone()) }))), false, true),
     BuiltinSpec::deno_only("break", Some(|c, _, _| Some(Rc::new(BreakCommand { ctx: c.clone(), cont: false }))), false, true),
     BuiltinSpec::deno_only("continue", Some(|c, _, _| Some(Rc::new(BreakCommand { ctx: c.clone(), cont: true }))), false, true),
     BuiltinSpec::deno_only("read", Some(|c, _, _| Some(Rc::new(ReadCommand { ctx: c.clone() }))), false, true),

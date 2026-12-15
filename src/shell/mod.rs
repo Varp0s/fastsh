@@ -5252,7 +5252,7 @@ mod tests {
         assert_eq!(r_zero.exit_code, 2);
 
         for bad in [
-            "case x in a) echo hi;; esac",
+            "function f { echo hi; }",
             "for ((i=0;i<3;i++)); do echo $i; done",
             "select d in a b; do echo $d; done",
         ] {

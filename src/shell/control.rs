@@ -44,7 +44,7 @@ use super::preprocess::{
 };
 use super::rewrite::rewrite_brace_groups;
 use super::rewrite_ctl::{
-    is_control_name, rewrite_control_flow, END_CMD, FOR_CMD, MAX_CTL_DEPTH, UNTIL_CMD,
+    is_control_name, rewrite_control_flow, CASE_CMD, END_CMD, FOR_CMD, MAX_CTL_DEPTH, UNTIL_CMD,
     WHILE_CMD,
 };
 use super::write_pipes_async;
@@ -167,6 +167,15 @@ pub(super) fn collect_control(
             }
             check_var_name(&var, info)?;
         }
+        CASE_CMD => {
+            if args.len() < 2 || !args.len().is_multiple_of(2) {
+                return Err("shell parse error: malformed `case` (internal)".to_string());
+            }
+            for pair in args[2..].chunks(2) {
+                check_case_pattern(&lit(&pair[0])?).map_err(|m| format!("shell parse error: {m}"))?;
+                pieces.push(lit(&pair[1])?);
+            }
+        }
         WHILE_CMD | UNTIL_CMD => {
             if args.len() != 3 {
                 return Err("shell parse error: malformed loop (internal)".to_string());
@@ -209,6 +218,113 @@ pub(super) fn collect_control(
     }
     info.ctl_depth -= 1;
     res
+}
+
+/// Compiles the glob alternatives of one `case` pattern. Quoted parts and backslash escapes are
+/// literal; `*`, `?` and `[...]` are globs; anything that would need expansion or extended globs
+/// is refused.
+fn compile_case_pattern(raw: &str) -> Result<Vec<glob::Pattern>, String> {
+    let chars: Vec<char> = raw.chars().collect();
+    let n = chars.len();
+    let unsupported = |what: &str| format!("{what} in a `case` pattern is not supported");
+    let mut alts: Vec<glob::Pattern> = Vec::new();
+    let (mut cur, mut lit) = (String::new(), String::new());
+    let mut i = 0;
+    let finish = |cur: &mut String, lit: &mut String, alts: &mut Vec<glob::Pattern>| -> Result<(), String> {
+        cur.push_str(&glob::Pattern::escape(lit));
+        lit.clear();
+        alts.push(glob::Pattern::new(cur).map_err(|e| format!("invalid `case` pattern `{raw}`: {e}"))?);
+        cur.clear();
+        Ok(())
+    };
+    while i < n {
+        match chars[i] {
+            '\\' => {
+                i += 1;
+                if let Some(&c) = chars.get(i) {
+                    lit.push(c);
+                }
+                i += 1;
+            }
+            '\'' => {
+                let end = chars[i + 1..].iter().position(|&c| c == '\'').ok_or("unterminated quote in a `case` pattern")? + i + 1;
+                lit.extend(&chars[i + 1..end]);
+                i = end + 1;
+            }
+            '"' => {
+                i += 1;
+                while i < n && chars[i] != '"' {
+                    match chars[i] {
+                        '$' | '`' => return Err(unsupported("variable or command expansion")),
+                        '\\' if matches!(chars.get(i + 1), Some('"' | '\\' | '$' | '`')) => {
+                            lit.push(chars[i + 1]);
+                            i += 2;
+                        }
+                        c => {
+                            lit.push(c);
+                            i += 1;
+                        }
+                    }
+                }
+                i += 1;
+            }
+            '|' => {
+                finish(&mut cur, &mut lit, &mut alts)?;
+                i += 1;
+            }
+            '*' | '?' => {
+                cur.push_str(&glob::Pattern::escape(&lit));
+                lit.clear();
+                cur.push(chars[i]);
+                i += 1;
+            }
+            '[' => {
+                let mut j = i + 1;
+                if matches!(chars.get(j), Some('!' | '^')) {
+                    j += 1;
+                }
+                if chars.get(j) == Some(&']') {
+                    j += 1;
+                }
+                while j < n && chars[j] != ']' {
+                    j += 1;
+                }
+                if j >= n {
+                    lit.push('[');
+                    i += 1;
+                    continue;
+                }
+                let body: String = chars[i + 1..j].iter().collect();
+                if body.contains("[:") || body.contains("[.") || body.contains("[=") {
+                    return Err(unsupported("a POSIX character class"));
+                }
+                cur.push_str(&glob::Pattern::escape(&lit));
+                lit.clear();
+                cur.push('[');
+                match body.strip_prefix('^') {
+                    Some(rest) => {
+                        cur.push('!');
+                        cur.push_str(rest);
+                    }
+                    None => cur.push_str(&body),
+                }
+                cur.push(']');
+                i = j + 1;
+            }
+            '$' | '`' => return Err(unsupported("variable or command expansion")),
+            '(' | ')' => return Err(unsupported("a parenthesis (extended glob)")),
+            c => {
+                lit.push(c);
+                i += 1;
+            }
+        }
+    }
+    finish(&mut cur, &mut lit, &mut alts)?;
+    Ok(alts)
+}
+
+pub(super) fn check_case_pattern(raw: &str) -> Result<(), String> {
+    compile_case_pattern(raw).map(|_| ())
 }
 
 /// `read` variable names must be literal identifiers (and not collide with the environment).
@@ -646,6 +762,53 @@ impl ShellCommand for IfCommand {
             let mut code = 0;
             if let Some(body) = chosen {
                 match step!(rn, body, false) {
+                    Step::Done(c) => code = c,
+                    Step::Sig(sig) => return pass_up(&state, sig),
+                }
+            }
+            rn.finish(&state, code)
+        }
+        .boxed_local()
+    }
+}
+
+pub(super) struct CaseCommand {
+    pub ctx: ExecCtx,
+    pub bodies: Rc<Bodies>,
+}
+
+impl ShellCommand for CaseCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        let (ctx, bodies) = (self.ctx.clone(), self.bodies.clone());
+        async move {
+            let ShellCommandContext { args, state, stdin, stdout, stderr, .. } = context;
+            if args.is_empty() || args.len().is_multiple_of(2) {
+                return fail(stdout, stderr, "case: internal usage error".into(), 2).await;
+            }
+            let word = args[0].to_string_lossy().into_owned();
+            let opts = glob::MatchOptions { case_sensitive: true, require_literal_separator: false, require_literal_leading_dot: false };
+            let mut preps: Vec<Arc<Prepared>> = Vec::new();
+            let mut chosen: Option<usize> = None;
+            for (k, pair) in args[1..].chunks(2).enumerate() {
+                let pats = compile_case_pattern(&pair[0].to_string_lossy());
+                let (Ok(pats), Some(prep)) = (pats, lookup(&bodies, &pair[1])) else {
+                    return fail(stdout, stderr, "case: unprepared clause (internal built-in used outside a parsed `case`)".into(), 2).await;
+                };
+                if chosen.is_none() && pats.iter().any(|p| p.matches_with(&word, opts)) {
+                    chosen = Some(k);
+                }
+                preps.push(prep);
+            }
+            let (guard, cur) = match open_slot(&state, false) {
+                Ok(v) => v,
+                Err(m) => return fail(stdout, stderr, format!("case: {m}"), 2).await,
+            };
+            let names = merge_names(&preps.iter().map(|p| &**p).collect::<Vec<_>>());
+            let mut rn = Runner { ctx: &ctx, id: guard.0, io: (stdin, stdout, stderr), names, cur };
+            let mut code = 0;
+            if let Some(k) = chosen {
+                match step!(rn, &preps[k], false) {
                     Step::Done(c) => code = c,
                     Step::Sig(sig) => return pass_up(&state, sig),
                 }
