@@ -37,7 +37,7 @@ use crate::runner_win;
 use crate::web;
 use crate::workspace_cache;
 
-use super::rewrite_ctl::END_CMD;
+use super::rewrite_ctl::{CASE_CMD, END_CMD, FOR_CMD, IF_CMD, UNTIL_CMD, WHILE_CMD};
 use super::control::{
     BreakCommand, CaseCommand, CtlEndCommand, ForCommand, IfCommand, ReadCommand, WhileCommand,
 };
@@ -3767,7 +3767,7 @@ impl ShellCommand for DynExecCommand {
             .boxed_local();
         }
         if matches!(
-            cmd_str.as_str(),
+            cmd_str.to_ascii_lowercase().as_str(),
             DYN_EXEC_INTERNAL
                 | WORD_EXEC_INTERNAL
                 | WORD_SETVAR_INTERNAL
@@ -3775,6 +3775,13 @@ impl ShellCommand for DynExecCommand {
                 | MULTI_REDIR_INTERNAL
                 | FG_DONE_INTERNAL
                 | FG_EXIT_INTERNAL
+                // control built-ins only run pieces prepared at their call site: never by a dynamic name
+                | FOR_CMD
+                | WHILE_CMD
+                | UNTIL_CMD
+                | IF_CMD
+                | CASE_CMD
+                | END_CMD
         ) {
             return async move {
                 async_err_continue(

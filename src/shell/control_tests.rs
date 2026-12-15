@@ -497,3 +497,20 @@ async fn break_and_continue_inside_groups_are_refused_not_misapplied() {
     .await;
     let _ = fs::remove_dir_all(d);
 }
+
+#[tokio::test]
+async fn internal_control_built_ins_cannot_be_reached_by_a_dynamic_name() {
+    let d = tmp("dyn");
+    for cmd in [
+        "c=__fastsh_for; $c 'echo hi' i 1",
+        "c=__FASTSH_IF; $c true 'echo hi'",
+        "c=__fastsh_while; $c false 'echo hi'",
+        "timeout 5 __fastsh_for 'echo hi' i 1",
+        "env __fastsh_if true 'echo hi'",
+        "echo 'echo hi' | xargs __fastsh_for i",
+    ] {
+        let (o, e, c) = run_any(&d, cmd).await;
+        assert!(c != 0 && !o.contains("hi") && e.contains("not found"), "{cmd}: {o} {e}");
+    }
+    let _ = fs::remove_dir_all(d);
+}
