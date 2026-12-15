@@ -129,3 +129,22 @@ async fn perl_regexp_flag_accepts_plain_patterns_and_rejects_pcre_only_features(
     }
     let _ = fs::remove_dir_all(d);
 }
+
+#[tokio::test]
+async fn rg_multiline_matches_across_lines_and_numbers_each_line() {
+    let d = tmp("multiline");
+    fs::write(d.join("f.rs"), "fn a() {\n    one();\n}\nfn b() {\n    two();\n}\n").unwrap();
+    let (o, e, c) = run(&d, r"rg -U -n 'fn a\(\) \{\n.*\n\}' f.rs").await;
+    assert_eq!(c, 0, "{e}");
+    assert_eq!(o, "1:fn a() {\n2:    one();\n3:}\n");
+    let (o, _, _) = run(&d, r"rg -U -o -n 'one\(\);\n\}' f.rs").await;
+    assert_eq!(o, "2:one();\n}\n");
+    let (_, _, c) = run(&d, r"rg -U 'nope\nnope' f.rs").await;
+    assert_eq!(c, 1);
+    let (_, e, c) = run(&d, r"rg -U --counts 'a' f.rs").await;
+    assert_eq!(c, 2, "{e}");
+    // without -U a pattern spanning lines is not silently wrong
+    let (_, _, c) = run(&d, r"rg -n 'a\(\) \{\n' f.rs").await;
+    assert_ne!(c, 0);
+    let _ = fs::remove_dir_all(d);
+}

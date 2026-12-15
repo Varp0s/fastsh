@@ -888,6 +888,7 @@ pub(super) const RG_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("counts", None, Some("counts")),
     FlagSpec::usize_range("max_columns", Some('M'), Some("max-columns"), 0, usize::MAX),
     FlagSpec::flag("files", None, Some("files")),
+    FlagSpec::flag("multiline", Some('U'), Some("multiline")),
     FlagSpec::flag("quiet", Some('q'), Some("quiet")),
     FlagSpec::flag("only_matching", Some('o'), Some("only-matching")),
     FlagSpec::flag("hidden", Some('.'), Some("hidden")),
@@ -1070,7 +1071,7 @@ impl Sink for SearchSink<'_> {
 
     fn matched(
         &mut self,
-        _searcher: &grep_searcher::Searcher,
+        searcher: &grep_searcher::Searcher,
         mat: &SinkMatch<'_>,
     ) -> Result<bool, Self::Error> {
         if self.abort_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
@@ -1089,8 +1090,15 @@ impl Sink for SearchSink<'_> {
         let line_bytes = trim_crlf_bytes(mat.bytes());
         let lnum = mat.line_number().unwrap_or(0);
         if self.only_matching && !self.invert_match {
+            let multi = searcher.multi_line();
             let _ = self.matcher.find_iter(line_bytes, |m| {
                 let snip = render_search_text(&line_bytes[m.start()..m.end()], self.max_columns, false);
+                // A multi-line block starts at `lnum`; count the newlines before this match.
+                let lnum = if multi {
+                    lnum + line_bytes[..m.start()].iter().filter(|&&b| b == b'\n').count() as u64
+                } else {
+                    lnum
+                };
                 let _ = match (self.prefix_name, self.line_nums) {
                     (Some(p), true) => writeln!(self.out, "{p}:{lnum}:{snip}"),
                     (Some(p), false) => writeln!(self.out, "{p}:{snip}"),
@@ -1099,6 +1107,18 @@ impl Sink for SearchSink<'_> {
                 };
                 true
             });
+        } else if searcher.multi_line() {
+            // A -U match spans whole lines: print each with its own line number, like rg.
+            for (k, line) in mat.bytes().split_inclusive(|&b| b == b'\n').enumerate() {
+                let text = render_search_text(line, self.max_columns, false);
+                let n = lnum + k as u64;
+                let _ = match (self.prefix_name, self.line_nums) {
+                    (Some(p), true) => writeln!(self.out, "{p}:{n}:{text}"),
+                    (Some(p), false) => writeln!(self.out, "{p}:{text}"),
+                    (None, true) => writeln!(self.out, "{n}:{text}"),
+                    (None, false) => writeln!(self.out, "{text}"),
+                };
+            }
         } else {
             let text = render_search_text(mat.bytes(), self.max_columns, false);
             let _ = match (self.prefix_name, self.line_nums) {
@@ -1202,6 +1222,7 @@ fn build_searcher(
     max_count: Option<u64>,
     grep_encoding: Option<grep_searcher::Encoding>,
     bom_sniffing: bool,
+    multiline: bool,
 ) -> grep_searcher::Searcher {
     let mut b = SearcherBuilder::new();
     b.binary_detection(bin_det)
@@ -1211,7 +1232,8 @@ fn build_searcher(
         .before_context(before_ctx)
         .after_context(after_ctx)
         .max_matches(max_count)
-        .bom_sniffing(bom_sniffing);
+        .bom_sniffing(bom_sniffing)
+        .multi_line(multiline);
     if grep_encoding.is_some() {
         b.encoding(grep_encoding);
     }
@@ -1523,6 +1545,7 @@ pub(super) fn run_search_sync(
     // and `rg` keep extended / literal syntax untouched.
     let basic_regexp = !is_rg && !fixed_strings && !parsed.has("extended_regexp") && !parsed.has("perl_regexp");
     let perl_regexp = parsed.has("perl_regexp");
+    let multiline = is_rg && parsed.has("multiline");
     let word_regexp = parsed.has("word_regexp");
     let line_regexp = parsed.has("line_regexp");
     let invert_match = parsed.has("invert_match");
@@ -1681,6 +1704,9 @@ pub(super) fn run_search_sync(
         None
     };
 
+    if per_pattern_counts && multiline {
+        return Err((2, "rg: -U/--multiline cannot be combined with --counts".into()));
+    }
     if per_pattern_counts {
         return run_rg_counts(
             cwd,
@@ -1708,7 +1734,9 @@ pub(super) fn run_search_sync(
 
     let mut builder = RegexMatcherBuilder::new();
     builder.fixed_strings(fixed_strings);
-    builder.crlf(true);
+    // grep-regex rejects a newline literal once a line terminator is set, so -U skips crlf
+    // (shortcut: end-of-line anchors then do not stop before CR in CRLF files under -U).
+    builder.crlf(!multiline);
     // Enable `(?m)` so `^` and `$` match every line boundary rather than whole-buffer ends.
     builder.multi_line(true);
     case_mode.apply(&mut builder);
@@ -1765,6 +1793,7 @@ pub(super) fn run_search_sync(
             max_count,
             searcher_enc,
             if use_fb { false } else { bom_sniffing },
+            multiline,
         );
         let (match_count, mut out, binary_offset) = search_slice_matches(
             &mut searcher,
@@ -1851,6 +1880,7 @@ pub(super) fn run_search_sync(
                 max_count,
                 explicit_grep_enc.clone(),
                 bom_sniffing,
+                multiline,
             );
             let explicit_searcher = if !text_mode && !explicit_files.is_empty() {
                 Some(build_searcher(
@@ -1861,6 +1891,7 @@ pub(super) fn run_search_sync(
                     max_count,
                     explicit_grep_enc.clone(),
                     bom_sniffing,
+                    multiline,
                 ))
             } else {
                 None
@@ -1875,6 +1906,7 @@ pub(super) fn run_search_sync(
                         max_count,
                         Some(ge),
                         false,
+                        multiline,
                     )
                 })
             } else {
@@ -2060,6 +2092,7 @@ pub(super) fn search_cached_tree(
                     max_count,
                     explicit_grep_enc_worker,
                     bom_sniffing,
+                    false,
                 );
                 let mut fallback_searcher = if encoding_mode == EncodingMode::Auto {
                     fallback_enc.and_then(to_grep_encoding).map(|ge| {
@@ -2070,6 +2103,7 @@ pub(super) fn search_cached_tree(
                             after_ctx,
                             max_count,
                             Some(ge),
+                            false,
                             false,
                         )
                     })
