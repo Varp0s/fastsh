@@ -9085,4 +9085,73 @@ model:
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn crush_trae_cn_and_workbuddy_install_uninstall_roundtrip() {
+        let (base, homes) = temp_homes("crush_trae_workbuddy");
+        let crush_dir = homes.xdg_config.join("crush");
+        let trae_dir = homes.appdata.join("Trae CN").join("User");
+        let wb_dir = homes.user_profile.join(".workbuddy");
+        for d in [&crush_dir, &trae_dir, &wb_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(
+            crush_dir.join("crush.json"),
+            r#"{"providers":{"x":{"api_key":"k"}},"mcp":{"other":{"type":"http","url":"https://e.test/mcp"}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            trae_dir.join("mcp.json"),
+            r#"{"mcpServers":{"other":{"command":"o.exe"}}}"#,
+        )
+        .unwrap();
+        // A CodeBuddy home must stay untouched by the standalone WorkBuddy agent.
+        fs::create_dir_all(&homes.codebuddy_home).unwrap();
+
+        let exe = std::env::current_exe().unwrap();
+        let only: Vec<String> = ["crush", "trae-cn", "workbuddy"].map(String::from).to_vec();
+        let out = run_install_filtered(&homes, &exe, false, None, true, false, Some(&only)).unwrap();
+        for name in ["Crush", "Trae CN", "WorkBuddy"] {
+            assert!(out.contains(name), "{name} missing: {out}");
+        }
+
+        let crush = parse_json_str(&fs::read_to_string(crush_dir.join("crush.json")).unwrap()).unwrap();
+        let f = &crush["mcp"]["fastsh"];
+        assert_eq!(f["args"], json!(["mcp"]));
+        assert!(f["command"].as_str().unwrap().ends_with("fastsh.exe"));
+        assert_eq!(crush["mcp"]["other"]["url"], "https://e.test/mcp");
+        assert_eq!(crush["providers"]["x"]["api_key"], "k");
+        let rules = fs::read_to_string(crush_dir.join("CRUSH.md")).unwrap();
+        assert!(rules.contains("fastsh"), "{rules}");
+
+        for p in [trae_dir.join("mcp.json"), wb_dir.join("mcp.json")] {
+            let v = parse_json_str(&fs::read_to_string(&p).unwrap()).unwrap();
+            assert_eq!(v["mcpServers"]["fastsh"]["args"], json!(["mcp"]), "{p:?}");
+        }
+        assert_eq!(
+            parse_json_str(&fs::read_to_string(trae_dir.join("mcp.json")).unwrap()).unwrap()
+                ["mcpServers"]["other"]["command"],
+            "o.exe"
+        );
+        assert!(!homes.codebuddy_home.join(".mcp.json").exists());
+
+        // A disabled Crush entry is not counted as configured.
+        assert!(!json_servers_has_fastsh(
+            r#"{"mcp":{"fastsh":{"command":"c","disabled":true}}}"#,
+            &["mcp"],
+            JsonServerShape::AtomCode
+        ));
+
+        run_uninstall_with_paths(&homes, false).unwrap();
+        let crush = parse_json_str(&fs::read_to_string(crush_dir.join("crush.json")).unwrap()).unwrap();
+        assert!(crush["mcp"].get("fastsh").is_none());
+        assert_eq!(crush["mcp"]["other"]["type"], "http");
+        let trae = parse_json_str(&fs::read_to_string(trae_dir.join("mcp.json")).unwrap()).unwrap();
+        assert!(trae["mcpServers"].get("fastsh").is_none());
+        assert_eq!(trae["mcpServers"]["other"]["command"], "o.exe");
+        let wb = parse_json_str(&fs::read_to_string(wb_dir.join("mcp.json")).unwrap()).unwrap();
+        assert!(wb.get("mcpServers").is_none_or(|s| s.get("fastsh").is_none()));
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }
