@@ -143,6 +143,11 @@ async fn rg_multiline_matches_across_lines_and_numbers_each_line() {
     assert_eq!(c, 1);
     let (_, e, c) = run(&d, r"rg -U --counts 'a' f.rs").await;
     assert_eq!(c, 2, "{e}");
+    // a plain `\n` pattern also matches CRLF files; `\n` inside a class is left alone
+    fs::write(d.join("crlf.rs"), "fn a() {\r\n    one();\r\n}\r\n").unwrap();
+    let (o, e, c) = run(&d, r"rg -U -n 'fn a\(\) \{\n[^\n]*one' crlf.rs").await;
+    assert_eq!(c, 0, "{e}");
+    assert!(o.starts_with("1:fn a() {") && o.contains("2:    one();"), "{o}");
     // without -U a pattern spanning lines is not silently wrong
     let (_, _, c) = run(&d, r"rg -n 'a\(\) \{\n' f.rs").await;
     assert_ne!(c, 0);

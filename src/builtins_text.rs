@@ -1510,8 +1510,7 @@ pub(crate) fn run_du_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
                 match entry.metadata() {
                     Ok(m) => total += m.len(),
                     Err(e) => {
-                        err.push_str(&format!("du: {e}
-"));
+                        err.push_str(&format!("du: {e}\n"));
                         code = 1;
                     }
                 }
@@ -3073,8 +3072,7 @@ pub(crate) fn run_timeout_sync(
     stdout: &mut ShellPipeWriter,
     stderr: &mut ShellPipeWriter,
 ) -> i32 {
-    let usage = "timeout: usage: timeout [-s SIGNAL] [-k DURATION] DURATION COMMAND [ARG]...
-";
+    let usage = "timeout: usage: timeout [-s SIGNAL] [-k DURATION] DURATION COMMAND [ARG]...\n";
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -3095,8 +3093,7 @@ pub(crate) fn run_timeout_sync(
     let dur = match crate::shell::parse_sleep_duration(dur_raw) {
         Ok(d) => d,
         Err(_) => {
-            let msg = format!("timeout: invalid time interval '{dur_raw}'
-");
+            let msg = format!("timeout: invalid time interval '{dur_raw}'\n");
             pipe_bytes(stdout, stderr, b"", msg.as_bytes());
             return 125;
         }

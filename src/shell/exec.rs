@@ -406,8 +406,7 @@ fn d_tree(
         Err(e) => (
             if e.starts_with("[blocked by --root") { 1 } else { 2 },
             String::new(),
-            format!("tree: {e}
-"),
+            format!("tree: {e}\n"),
         ),
     }
 }

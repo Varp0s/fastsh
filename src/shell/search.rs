@@ -1241,6 +1241,36 @@ fn build_searcher(
     b.build()
 }
 
+/// Rewrites an escaped `\n` outside bracket classes to `(?:\r?\n)`.
+/// shortcut: `\n` inside `[...]` stays LF-only, upgrade if class-based multiline patterns matter.
+fn crlf_tolerant_newlines(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len() + 8);
+    let mut in_class = false;
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some('n') if !in_class => out.push_str("(?:\\r?\\n)"),
+                Some(next) => {
+                    out.push('\\');
+                    out.push(next);
+                }
+                None => out.push('\\'),
+            },
+            '[' => {
+                in_class = true;
+                out.push(c);
+            }
+            ']' => {
+                in_class = false;
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 fn format_count_line(display: &str, count: u64, show_prefix: bool) -> String {
     if show_prefix {
         format!("{display}:{count}\n")
@@ -1732,6 +1762,15 @@ pub(super) fn run_search_sync(
             ctx,
         );
     }
+
+    // -U on Windows: a `\n` in the pattern must also match CRLF line ends, else it silently misses.
+    let crlf_patterns: Vec<String>;
+    let matcher_patterns = if multiline && !fixed_strings {
+        crlf_patterns = matcher_patterns.iter().map(|p| crlf_tolerant_newlines(p)).collect();
+        &crlf_patterns[..]
+    } else {
+        matcher_patterns
+    };
 
     let mut builder = RegexMatcherBuilder::new();
     builder.fixed_strings(fixed_strings);
