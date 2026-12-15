@@ -1114,20 +1114,20 @@ pub(super) const HEREDOC_UNSUPPORTED_MSG: &str =
     "shell parse error: heredocs (<<) are not supported; pass via -c/-e or a temp file";
 
 /// A parsed `<<WORD` / `<<-WORD` heredoc redirect operator.
-struct HeredocRedirect {
+pub(super) struct HeredocRedirect {
     /// Unquoted delimiter bytes (empty when no delimiter word follows `<<`).
-    delim: Vec<u8>,
+    pub(super) delim: Vec<u8>,
     /// `<<-` strips leading tabs from body lines and the terminator line.
-    strip_tabs: bool,
+    pub(super) strip_tabs: bool,
     /// Any quoting in the delimiter disables expansions inside the body.
-    quoted: bool,
+    pub(super) quoted: bool,
     /// Byte index just past the delimiter word.
-    end: usize,
+    pub(super) end: usize,
 }
 
 /// Parses a heredoc redirect starting at `bytes[lt..]` (`<<`, `<<-`, optionally quoted
 /// delimiter). Callers must exclude `<<<` herestrings before calling.
-fn parse_heredoc_redirect(bytes: &[u8], lt: usize) -> HeredocRedirect {
+pub(super) fn parse_heredoc_redirect(bytes: &[u8], lt: usize) -> HeredocRedirect {
     let mut j = lt + 2;
     let strip_tabs = if bytes.get(j) == Some(&b'-') {
         j += 1;
@@ -1195,7 +1195,7 @@ fn parse_heredoc_redirect(bytes: &[u8], lt: usize) -> HeredocRedirect {
 /// Scans heredoc body lines starting at `start` (just past the redirect line's newline).
 /// Returns `(body_end, resume)`: `body_end` is where the terminator line begins (or the
 /// input end when unterminated) and `resume` is just past the terminator line.
-fn scan_heredoc_body(bytes: &[u8], start: usize, delim: &[u8], strip_tabs: bool) -> (usize, usize) {
+pub(super) fn scan_heredoc_body(bytes: &[u8], start: usize, delim: &[u8], strip_tabs: bool) -> (usize, usize) {
     let mut i = start;
     let mut body_end = start;
     while i < bytes.len() {

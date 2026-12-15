@@ -2,7 +2,10 @@ mod batch;
 mod exec;
 pub(crate) mod fence;
 mod fs_ops;
+#[cfg(test)]
+mod habits_tests;
 mod preprocess;
+mod rewrite;
 pub(crate) mod search;
 mod text_ops;
 
