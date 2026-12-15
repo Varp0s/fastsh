@@ -2725,6 +2725,34 @@ impl ShellCommand for FindCommand {
 
 /// Pre-scans `find` arguments for unsupported predicates so external fallback can run
 /// before the built-in walks the filesystem.
+fn find_newermt(raw: &str) -> Option<std::time::SystemTime> {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    if let Some(age) = raw.strip_suffix(" ago") {
+        let (amount, unit) = age.split_once(' ')?;
+        let seconds = match unit {
+            "second" | "seconds" => 1,
+            "minute" | "minutes" => 60,
+            "hour" | "hours" => 3600,
+            "day" | "days" => 86400,
+            _ => return None,
+        };
+        let age = amount.parse::<u64>().ok()?.checked_mul(seconds)?;
+        return SystemTime::now().checked_sub(Duration::from_secs(age));
+    }
+    let (day, clock) = raw.split_once([' ', 'T']).unwrap_or((raw, "00:00"));
+    let day = crate::metrics::NaiveDate::parse(day).ok()?;
+    let mut parts = clock.split(':');
+    let hour: u16 = parts.next()?.parse().ok()?;
+    let minute: u16 = parts.next()?.parse().ok()?;
+    let second: u16 = parts.next().unwrap_or("0").parse().ok()?;
+    if hour > 23 || minute > 59 || second > 59 || parts.next().is_some() {
+        return None;
+    }
+    let ms = crate::metrics::local_ymd_hms_ms(day.year, day.month, day.day, hour, minute, second, 0);
+    UNIX_EPOCH.checked_add(Duration::from_millis(ms))
+}
+
 pub(super) fn check_find_unsupported_expr(args: &[String]) -> Option<String> {
     let mut i = 0;
     while i < args.len() {
@@ -2737,6 +2765,12 @@ pub(super) fn check_find_unsupported_expr(args: &[String]) -> Option<String> {
     while i < args.len() {
         match args[i].as_str() {
             "!" | "-not" | "-print" | "-a" | "-and" => i += 1,
+            "-newermt" => {
+                if find_newermt(args.get(i + 1)?).is_none() {
+                    return Some("find: unsupported -newermt date format".into());
+                }
+                i += 2;
+            }
             "-maxdepth" | "-mindepth" | "-type" | "-name" | "-iname" | "-path" | "-size" => {
                 i += 2;
             }
@@ -2843,6 +2877,7 @@ pub(super) fn run_find_sync(
     let mut name_filters: Vec<(bool, bool, glob::Pattern)> = Vec::new();
     let mut path_filters: Vec<(bool, glob::Pattern)> = Vec::new();
     let mut size_filters: Vec<SizeFilter> = Vec::new();
+    let mut newer_filters = Vec::new();
     let mut exec_cmd: Option<(String, Vec<String>, bool)> = None;
 
     let mut next_negated = false;
@@ -2859,6 +2894,13 @@ pub(super) fn run_find_sync(
                 max_depth = Some(v.parse().map_err(|_| format!("invalid -maxdepth '{v}'"))?);
                 next_negated = false;
                 i += 1;
+            }
+            "-newermt" => {
+                let raw = args.get(i + 1).ok_or("-newermt requires a date")?;
+                let cutoff = find_newermt(raw).ok_or("expected -newermt YYYY-MM-DD [HH:MM[:SS]] or 'N days ago'")?;
+                newer_filters.push((next_negated, cutoff));
+                next_negated = false;
+                i += 2;
             }
             "-mindepth" => {
                 i += 1;
@@ -2987,6 +3029,7 @@ pub(super) fn run_find_sync(
         let name_filters = name_filters.clone();
         let path_filters = path_filters.clone();
         let size_filters = size_filters.clone();
+        let newer_filters = &newer_filters;
         let cwd_owned = cwd_owned.clone();
         let single_root_prefix = single_root_prefix.clone();
         let ctx_worker = ctx.clone();
@@ -3063,6 +3106,14 @@ pub(super) fn run_find_sync(
                 }
             }
 
+            if !newer_filters.is_empty() {
+                let Some(time) = e.metadata().ok().and_then(|m| m.modified().ok()) else {
+                    return WalkState::Continue;
+                };
+                if newer_filters.iter().any(|&(neg, cutoff)| (time > cutoff) == neg) {
+                    return WalkState::Continue;
+                }
+            }
             flush.local.push(rel);
             WalkState::Continue
         })
@@ -3308,6 +3359,33 @@ mod tests {
         let r_l = run_command("grep -lc hit a.txt b.txt", Some(&cwd), None).await.unwrap();
         assert!(!r_l.stdout.contains("b.txt"), "-l wins over -c: {}", r_l.stdout);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn find_newermt_is_strict_and_respects_negation() {
+        use super::find_newermt;
+        use std::time::Duration;
+        let dir = temp_dir("newermt");
+        let cwd = dir.to_string_lossy();
+        let day = find_newermt("2024-02-29").unwrap();
+        for (name, seconds) in [("equal", 0), ("later", 1)] {
+            std::fs::File::create(dir.join(name)).unwrap()
+                .set_modified(day + Duration::from_secs(seconds)).unwrap();
+        }
+        for (expr, name) in [
+            ("-newermt 2024-02-29", "later"),
+            ("! -newermt '2024-02-29 00:00'", "equal"),
+            ("-newermt 2024-02-29 ! -newermt 2024-02-29T00:00:01", "later"),
+        ] {
+            let cmd = format!("find . -type f {expr}");
+            let r = crate::shell::run_command_with_root(&cmd, Some(&cwd), None, Some(&dir)).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{}", r.stderr);
+            assert_eq!(r.stdout.trim().trim_start_matches("./"), name);
+        }
+        assert!(find_newermt("2 hours ago").is_some());
+        assert!(find_newermt("2023-02-29").is_none());
+        assert!(find_newermt("2024-01-01 24:00").is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

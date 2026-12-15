@@ -254,7 +254,7 @@ fn civil_from_days(z: i64) -> NaiveDate {
     }
 }
 
-fn local_ymd_hms_ms(
+pub(crate) fn local_ymd_hms_ms(
     year: i32,
     month: u8,
     day: u8,
