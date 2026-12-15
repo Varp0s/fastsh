@@ -3030,6 +3030,125 @@ pub(crate) fn run_time_sync(
     code
 }
 
+pub struct TimeoutCommand {
+    pub(crate) ctx: ExecCtx,
+}
+
+impl ShellCommand for TimeoutCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        let ctx = self.ctx.clone();
+        async move {
+            let args = arg_strings(&context.args);
+            let cwd = context.state.cwd().clone();
+            let env_map = context.state.env_vars().clone();
+            let stdin_opt = if stdin_is_connected(&context.stdin) {
+                Some(context.stdin)
+            } else {
+                None
+            };
+            let mut stdout = context.stdout;
+            let mut stderr = context.stderr;
+            let code = tokio::task::spawn_blocking(move || {
+                run_timeout_sync(&args, &cwd, &env_map, &ctx, stdin_opt, &mut stdout, &mut stderr)
+            })
+            .await
+            .unwrap_or(1);
+            ExecuteResult::from_exit_code(code)
+        }
+        .boxed_local()
+    }
+}
+
+/// `timeout [-k D] [-s SIG] [--foreground] [--preserve-status] DURATION COMMAND [ARG]...`.
+/// The command goes through `dispatch_subcommand` (same route and `--root` rules as `env` and
+/// `xargs`) under a private `ExecStats`, so only this command is aborted at the deadline.
+/// Signal and kill-after options are accepted and ignored: expiry always terminates the job.
+pub(crate) fn run_timeout_sync(
+    args: &[String],
+    cwd: &Path,
+    env: &HashMap<std::ffi::OsString, std::ffi::OsString>,
+    ctx: &ExecCtx,
+    stdin: Option<ShellPipeReader>,
+    stdout: &mut ShellPipeWriter,
+    stderr: &mut ShellPipeWriter,
+) -> i32 {
+    let usage = "timeout: usage: timeout [-s SIGNAL] [-k DURATION] DURATION COMMAND [ARG]...
+";
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-s" | "-k" | "--signal" | "--kill-after" => i += 2,
+            "--foreground" | "--preserve-status" | "-v" | "--verbose" => i += 1,
+            a if a.starts_with("--signal=") || a.starts_with("--kill-after=") => i += 1,
+            "--" => {
+                i += 1;
+                break;
+            }
+            _ => break,
+        }
+    }
+    let (Some(dur_raw), true) = (args.get(i), args.len() > i + 1) else {
+        pipe_bytes(stdout, stderr, b"", usage.as_bytes());
+        return 125;
+    };
+    let dur = match crate::shell::parse_sleep_duration(dur_raw) {
+        Ok(d) => d,
+        Err(_) => {
+            let msg = format!("timeout: invalid time interval '{dur_raw}'
+");
+            pipe_bytes(stdout, stderr, b"", msg.as_bytes());
+            return 125;
+        }
+    };
+    let rest = &args[i + 1..];
+    let child = ExecCtx {
+        stats: Arc::new(ExecStats::default()),
+        root: ctx.root.clone(),
+        // No abort event: the child wait then polls its abort flag every 50 ms.
+        abort_event: None,
+        allowed_read_files: ctx.allowed_read_files.clone(),
+    };
+    child.set_fallback_pref(ctx.fallback_preference());
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let watcher = {
+        let (parent, own, fired) = (ctx.stats.clone(), child.stats.clone(), fired.clone());
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + dur;
+            loop {
+                let wait = deadline.saturating_duration_since(Instant::now()).min(std::time::Duration::from_millis(10));
+                match done_rx.recv_timeout(wait) {
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    _ => return,
+                }
+                if parent.abort_flag.load(Ordering::Acquire) {
+                    own.abort_flag.store(true, Ordering::Release);
+                    return;
+                }
+                if Instant::now() >= deadline {
+                    fired.store(true, Ordering::Release);
+                    own.abort_flag.store(true, Ordering::Release);
+                    return;
+                }
+            }
+        })
+    };
+    let (code, o, e, used_ext) = dispatch_subcommand(&rest[0], &rest[1..], cwd, env, &child, stdin);
+    drop(done_tx);
+    let _ = watcher.join();
+    if used_ext || child.stats.used_external.load(Ordering::Relaxed) {
+        ctx.stats.used_external.store(true, Ordering::Relaxed);
+    }
+    ctx.record_lossy_replacements(child.stats.lossy_replacements.load(Ordering::Relaxed));
+    pipe_bytes(stdout, stderr, o.as_bytes(), e.as_bytes());
+    if fired.load(Ordering::Acquire) {
+        124
+    } else {
+        code
+    }
+}
+
 pub struct FoldCommand {
     pub(crate) ctx: ExecCtx,
 }

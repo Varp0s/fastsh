@@ -1543,6 +1543,7 @@ fn is_in_process_builtin_op(verb: &str) -> bool {
             | "tee"
             | "test"
             | "time"
+            | "timeout"
             | "touch"
             | "tr"
             | "true"

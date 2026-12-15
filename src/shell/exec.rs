@@ -24,10 +24,10 @@ use crate::builtins_code::{
 };
 use crate::builtins_text::{
     run_awk_sync, run_compact_sync, run_cut_sync, run_date_sync, run_du_sync, run_env_sync,
-    run_fold_sync, run_hostname_sync, run_nl_sync, run_path_util_sync, run_printenv_sync,
+    run_fold_sync, run_hostname_sync, run_nl_sync, run_path_util_sync, run_printenv_sync, run_timeout_sync,
     run_printf_sync, run_stat_sync, run_tee_sync, run_time_sync, run_touch_sync, run_tr_sync,
     run_which_sync, run_whoami_sync, run_xargs_sync, AwkCommand, CompactCommand, CutCommand,
-    DuCommand, EnvCommand, FoldCommand, NlCommand, PathUtilCommand, PathUtilKind, PrintenvCommand,
+    DuCommand, EnvCommand, FoldCommand, NlCommand, TimeoutCommand, PathUtilCommand, PathUtilKind, PrintenvCommand,
     PrintfCommand, StatCommand, SysUtilCommand, SysUtilKind, TeeCommand, TimeCommand,
     TouchCommand, TrCommand, WhichCommand, XargsCommand,
 };
@@ -702,7 +702,7 @@ fn d_printf(
     run_printf_sync(args)
 }
 
-fn parse_sleep_duration(raw: &str) -> Result<Duration, String> {
+pub(crate) fn parse_sleep_duration(raw: &str) -> Result<Duration, String> {
     if raw.is_empty() {
         return Err("sleep: invalid time interval ''".to_string());
     }
@@ -877,6 +877,24 @@ fn d_time(
     })
 }
 
+fn d_timeout(
+    _n: &str,
+    args: &[String],
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+    ctx: &ExecCtx,
+    stdin: Option<ShellPipeReader>,
+) -> (i32, String, String) {
+    run_with_captured_pipes(ctx, stdin, |st, out, err| {
+        let s_opt = if stdin_is_connected(&st) {
+            Some(st)
+        } else {
+            None
+        };
+        run_timeout_sync(args, cwd, env, ctx, s_opt, out, err)
+    })
+}
+
 fn d_fetch(
     _n: &str,
     args: &[String],
@@ -976,6 +994,7 @@ static BUILTIN_REGISTRY: &[BuiltinSpec] = &[
     BuiltinSpec::full("whoami", Some(|c, _, _| Some(Rc::new(SysUtilCommand { ctx: c.clone(), kind: SysUtilKind::Whoami }))), d_sys_util, DirectTier::Instant, false, false).with_env(),
     BuiltinSpec::full("printenv", Some(|c, _, _| Some(Rc::new(PrintenvCommand { ctx: c.clone() }))), d_printenv, DirectTier::Instant, false, false).with_env(),
     BuiltinSpec::full("time", Some(|c, _, _| Some(Rc::new(TimeCommand { ctx: c.clone() }))), d_time, DirectTier::Fast, false, false).with_env(),
+    BuiltinSpec::full("timeout", Some(|c, _, _| Some(Rc::new(TimeoutCommand { ctx: c.clone() }))), d_timeout, DirectTier::Fast, false, false).with_env(),
     BuiltinSpec::full("fold", Some(|c, _, _| Some(Rc::new(FoldCommand { ctx: c.clone() }))), d_fold, DirectTier::Fast, false, false),
     BuiltinSpec::full("compact", Some(|c, _, _| Some(Rc::new(CompactCommand { ctx: c.clone() }))), d_compact, DirectTier::Fast, false, false),
     BuiltinSpec::full("awk", Some(|c, _, _| Some(Rc::new(AwkCommand { ctx: c.clone() }))), d_awk, DirectTier::Fast, false, false),
