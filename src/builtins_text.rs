@@ -1471,10 +1471,18 @@ pub(crate) fn run_du_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
 
         let mut totals: HashMap<PathBuf, u64> = HashMap::new();
         totals.insert(root.clone(), 0);
-        for entry in WalkBuilder::new(&root).standard_filters(false).threads(4).build().flatten() {
+        for entry in WalkBuilder::new(&root).standard_filters(false).build() {
             if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                 return (124, String::new(), String::new());
             }
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    err.push_str(&format!("du: {e}\n"));
+                    code = 1;
+                    continue;
+                }
+            };
             if ctx.root.is_some()
                 && entry.path_is_symlink()
                 && ctx
@@ -1486,7 +1494,14 @@ pub(crate) fn run_du_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                 totals.entry(normalize_drive_upper_path(entry.path())).or_insert(0);
             } else if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
-                let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                let sz = match entry.metadata() {
+                    Ok(m) => m.len(),
+                    Err(e) => {
+                        err.push_str(&format!("du: {e}\n"));
+                        code = 1;
+                        continue;
+                    }
+                };
                 let mut cur = entry.path().parent();
                 while let Some(dir) = cur {
                     let dir_norm = normalize_drive_upper_path(dir);
@@ -6149,6 +6164,28 @@ mod tests {
             let r = crate::shell::run_command(bad_cmd, None, None).await.unwrap();
             assert_eq!(r.exit_code, 2, "expected exit 2 for `{bad_cmd}`, got out=`{}` err=`{}`", r.stdout, r.stderr);
         }
+    }
+
+    #[tokio::test]
+    async fn du_reports_unreadable_subtrees_and_keeps_readable_totals() {
+        let base = std::env::temp_dir().join(format!("fastsh_du_denied_{}", std::process::id()));
+        let denied = base.join("denied");
+        fs::create_dir_all(&denied).unwrap();
+        fs::write(base.join("readable"), [0; 1024]).unwrap();
+        fs::write(denied.join("hidden"), [0; 1024]).unwrap();
+        let acl = |args: &[&str]| std::process::Command::new("icacls.exe")
+            .arg(&denied).args(args).output().unwrap().status.success();
+        if !acl(&["/deny", "*S-1-1-0:(RD)"]) {
+            fs::remove_dir_all(base).unwrap();
+            return; // Volume lacks ACL support.
+        }
+        let result = crate::shell::run_command("du -s .", Some(&base.to_string_lossy()), None).await;
+        assert!(acl(&["/remove:d", "*S-1-1-0"]));
+        fs::remove_dir_all(base).unwrap();
+        let result = result.unwrap();
+        assert_eq!(result.exit_code, 1);
+        assert_eq!(result.stdout, "1\t.\n");
+        assert!(result.stderr.contains("denied"), "{}", result.stderr);
     }
 
     #[tokio::test]
