@@ -469,3 +469,29 @@ async fn double_bracket_maps_onto_plain_tests_or_fails_loudly() {
     }
     let _ = fs::remove_dir_all(d);
 }
+
+#[tokio::test]
+async fn break_and_continue_inside_groups_are_refused_not_misapplied() {
+    let d = tmp("sub_break");
+    for cmd in [
+        "for i in 1 2; do (break); echo $i; done",
+        "for i in 1 2; do x=$(continue); done",
+        "for i in 1 2; do echo a | break; done",
+        "for i in 1 2; do { echo a; break; }; done",
+        "for i in 1 2; do ( if true; then continue; fi ); done",
+    ] {
+        let (o, e, c) = run_any(&d, cmd).await;
+        assert!(c != 0 && o.is_empty() && e.contains("not supported"), "{cmd}: {o} {e}");
+    }
+    // a loop inside a group is its own scope
+    check(
+        &d,
+        &[
+            ("( for i in 1 2; do echo $i; break; done )", "1\n", 0),
+            ("for i in 1 2; do (for j in 1 2; do break; done; echo in$i); done", "in1\nin2\n", 0),
+            ("echo x | while read l; do break; done; echo ok", "ok\n", 0),
+        ],
+    )
+    .await;
+    let _ = fs::remove_dir_all(d);
+}

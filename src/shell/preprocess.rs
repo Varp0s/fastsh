@@ -4080,6 +4080,8 @@ pub(super) struct AstWalkInfo {
     /// Prepared pieces of `for`/`while`/`until`/`if` constructs, keyed by their source text.
     pub ctl_bodies: super::control::Bodies,
     pub ctl_depth: usize,
+    /// Nesting inside `( )`, `$( )` and pipeline stages since the innermost loop construct.
+    pub sub_depth: usize,
 }
 
 fn record_output_redirect_word(w: &parser::Word, info: &mut AstWalkInfo) {
@@ -4542,9 +4544,11 @@ fn collect_pipeline_inner(
                     info.fetch_pipes.push((arg_key, true, head_limit));
                 }
             }
+            info.sub_depth += 1;
             collect_command(&ps.current.inner, cwd, root, table, info)?;
             info.sim_cwd = saved_cwd.clone();
             collect_pipeline_inner(&ps.next, cwd, root, table, info)?;
+            info.sub_depth -= 1;
             info.sim_cwd = saved_cwd;
         }
     }
@@ -4691,6 +4695,8 @@ fn collect_multiredir_inner(
             super::control::collect_control(&lower, inner, cwd, root, table, info)?;
         } else if lower == "read" {
             super::control::collect_read(inner, info)?;
+        } else if matches!(lower.as_str(), "break" | "continue") {
+            super::control::check_loop_ctl_context(&lower, info)?;
         } else if lower == "cd" {
             let dispatch_plausible = specs.iter().all(|s| match (&s.op, &s.target) {
                 (MultiRedirOp::Input, Some(w)) => literal_word_text(w)
@@ -4771,6 +4777,8 @@ fn collect_command(
                             simulate_cd_arg(info, root, &simple.args);
                         } else if super::rewrite_ctl::is_control_name(&lower) {
                             super::control::collect_control(&lower, &simple.args, cwd, root, table, info)?;
+                        } else if matches!(lower.as_str(), "break" | "continue") {
+                            super::control::check_loop_ctl_context(&lower, info)?;
                         } else if lower == "read" {
                             super::control::collect_read(&simple.args, info)?;
                         }
@@ -4789,7 +4797,9 @@ fn collect_command(
         }
         CommandInner::Subshell(sub) => {
             let saved_cwd = info.sim_cwd.clone();
+            info.sub_depth += 1;
             collect_ast_commands_inner(sub, cwd, root, table, info, false)?;
+            info.sub_depth -= 1;
             info.sim_cwd = saved_cwd;
         }
     }
@@ -4808,7 +4818,9 @@ fn collect_word_parts_subcommands(
             WordPart::Command(sub) => {
                 let saved_cwd = info.sim_cwd.clone();
                 info.subst_depth += 1;
+                info.sub_depth += 1;
                 let res = collect_ast_commands_inner(sub, cwd, root, table, info, false);
+                info.sub_depth -= 1;
                 info.subst_depth -= 1;
                 info.sim_cwd = saved_cwd;
                 res?;

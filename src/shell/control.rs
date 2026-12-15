@@ -193,6 +193,8 @@ pub(super) fn collect_control(
             }
         }
     }
+    // a loop is its own `break` / `continue` scope: groups around the loop do not count
+    let saved_sub = if matches!(name, FOR_CMD | WHILE_CMD | UNTIL_CMD) { std::mem::take(&mut info.sub_depth) } else { info.sub_depth };
     info.ctl_depth += 1;
     if info.ctl_depth > MAX_CTL_DEPTH {
         return Err(format!("shell parse error: control-flow nesting exceeds the maximum depth ({MAX_CTL_DEPTH})"));
@@ -217,6 +219,7 @@ pub(super) fn collect_control(
         }
     }
     info.ctl_depth -= 1;
+    info.sub_depth = saved_sub;
     res
 }
 
@@ -325,6 +328,18 @@ fn compile_case_pattern(raw: &str) -> Result<Vec<glob::Pattern>, String> {
 
 pub(super) fn check_case_pattern(raw: &str) -> Result<(), String> {
     compile_case_pattern(raw).map(|_| ())
+}
+
+/// `break` / `continue` act on the enclosing loop through the shared slot, so inside a subshell,
+/// a command substitution, a `{ }` group (a subshell here) or a pipeline stage they would end the
+/// loop although bash would not: refuse instead of guessing.
+pub(super) fn check_loop_ctl_context(name: &str, info: &AstWalkInfo) -> Result<(), String> {
+    if info.sub_depth > 0 {
+        return Err(format!(
+            "shell parse error: `{name}` inside `( )`, `$( )`, a `{{ }}` group or a pipeline stage is not supported (it would not act on the loop as in bash); move it out of the group, e.g. `if cond; then {name}; fi`"
+        ));
+    }
+    Ok(())
 }
 
 /// `read` variable names must be literal identifiers (and not collide with the environment).
