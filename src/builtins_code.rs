@@ -1025,8 +1025,20 @@ fn tokenize_jq(src: &str) -> Result<Vec<JqTok>, JqParseError> {
                 return Err(JqParseError::Unsupported("multi-argument functions (`;`)"));
             }
             '@' => {
+                if let Some(rest) = src[i..].strip_prefix("@tsv") {
+                    if !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                        && !rest.trim_start().starts_with('"')
+                    {
+                        toks.push(JqTok {
+                            kind: JqTokKind::Ident("@tsv".into()),
+                            ws_before: cur_ws,
+                        });
+                        i += 4;
+                        continue;
+                    }
+                }
                 return Err(JqParseError::Unsupported(
-                    "`@format` strings (@csv, @tsv, @json, @base64, @uri, @html, @sh, ...)",
+                    "format strings other than standalone @tsv",
                 ));
             }
             _ => {}
@@ -1395,7 +1407,7 @@ impl JqParser {
             "false" => Ok((JqExpr::Literal(Value::Bool(false)), 1)),
             "empty" => Ok((JqExpr::Empty, 1)),
             "if" => self.parse_if_expr(depth),
-            "length" | "keys" | "keys_unsorted" | "values" | "type" | "reverse" | "unique"
+            "@tsv" | "length" | "keys" | "keys_unsorted" | "values" | "type" | "reverse" | "unique"
             | "add" | "min" | "max" | "to_entries" | "from_entries" | "tojson" | "fromjson"
             | "tonumber" | "tostring" | "not" | "sort" | "ascii_downcase" | "ascii_upcase" => {
                 Ok((JqExpr::Builtin(name, None), 1))
@@ -2384,6 +2396,36 @@ fn eval_jq_depth(
             "values" => Ok(if input.is_null() { Vec::new() } else { vec![input.clone()] }),
             "type" => Ok(vec![Value::String(jq_type_name(input).into())]),
             "not" => Ok(vec![Value::Bool(!jq_truthy(input))]),
+            "@tsv" => {
+                let Value::Array(fields) = input else {
+                    return Err("jq: @tsv requires an array".into());
+                };
+                let mut row = String::new();
+                for (i, field) in fields.iter().enumerate() {
+                    if i != 0 {
+                        row.push('\t');
+                    }
+                    match field {
+                        Value::Null => {}
+                        Value::String(s) => {
+                            for c in s.chars() {
+                                match c {
+                                    '\t' => row.push_str("\\t"),
+                                    '\r' => row.push_str("\\r"),
+                                    '\n' => row.push_str("\\n"),
+                                    '\\' => row.push_str("\\\\"),
+                                    _ => row.push(c),
+                                }
+                            }
+                        }
+                        Value::Array(_) | Value::Object(_) => {
+                            return Err("jq: @tsv fields must be scalars".into());
+                        }
+                        _ => row.push_str(&jq_value_to_string(field)),
+                    }
+                }
+                Ok(vec![Value::String(row)])
+            }
             "tostring" => Ok(vec![Value::String(jq_value_to_string(input))]),
             "tojson" => Ok(vec![Value::String(serde_json::to_string(input).unwrap_or_default())]),
             "fromjson" => match input {
@@ -3849,6 +3891,20 @@ mod tests {
             String::from_utf8_lossy(&out).replace("\r\n", "\n"),
             String::from_utf8_lossy(&err).into_owned(),
         )
+    }
+
+    #[test]
+    fn jq_tsv_escapes_fields_and_keeps_templates_eligible_for_fallback() {
+        let filter = r#"["é\t\n\r\\", null, 42, true, ""] | @tsv"#;
+        let (code, out, err) = run_jq_direct(&["-n", "-r", filter], Path::new("."));
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out, "é\\t\\n\\r\\\\\t\t42\ttrue\t\n");
+        for bad in ["1 | @tsv", "[{}] | @tsv", "[[]] | @tsv"] {
+            assert_ne!(run_jq_direct(&["-n", bad], Path::new(".")).0, 0);
+        }
+        for other in ["@csv", "@tsv_extra", r#"@tsv "template""#] {
+            assert!(jq_unsupported_filter_reason(&[other.into()]).is_some());
+        }
     }
 
     #[test]
