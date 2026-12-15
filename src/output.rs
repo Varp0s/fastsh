@@ -3145,7 +3145,7 @@ pub fn format_budgeted_batch_measured(
                 } else {
                     builtin_count += 1;
                 }
-                let failed = run.exit_code != 0 || run.timed_out;
+                let failed = crate::metrics::is_command_failure(&jobs[idx].cmd, run);
                 if failed {
                     error_count += 1;
                 }
