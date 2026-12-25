@@ -2235,6 +2235,52 @@ fn missing_symbol_message(file: &str, ext: &str, lines: &[&str], symbol: &str) -
     message
 }
 
+/// Rewrites the range forms known from `sed` and `head` to `file:start-end`: `file 1 120`,
+/// `file 1-200`, `file 1:250` and `-n 1-30 file`. A plain `-n` is accepted, numbers are shown anyway.
+fn slice_specs_from_loose_args(args: &[String]) -> Vec<String> {
+    let range = |arg: Option<&String>| -> Option<String> {
+        let text = arg?.replace(':', "-");
+        let starts_with_digit = text.starts_with(|c: char| c.is_ascii_digit());
+        (starts_with_digit && text.split(',').all(|seg| parse_slice_range(seg, 0).is_some()))
+            .then_some(text)
+    };
+    let is_number =
+        |arg: Option<&String>| arg.is_some_and(|a| !a.is_empty() && a.bytes().all(|b| b.is_ascii_digit()));
+    let mut out = Vec::with_capacity(args.len());
+    let mut for_all: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        i += 1;
+        if arg == "-n" {
+            if let Some(r) = range(args.get(i)) {
+                for_all = Some(r);
+                i += 1;
+            }
+        } else if arg == "-C" || arg == "--context" {
+            out.push(arg.clone());
+            out.extend(args.get(i).cloned());
+            i += 1;
+        } else if arg.starts_with('-') || parse_slice_spec(arg, 0).is_some() {
+            out.push(arg.clone());
+        } else if let Some(r) = range(args.get(i)) {
+            i += 1;
+            if is_number(Some(&r)) && is_number(args.get(i)) {
+                out.push(format!("{arg}:{r}-{}", args[i]));
+                i += 1;
+            } else {
+                out.push(format!("{arg}:{r}"));
+            }
+        } else {
+            match &for_all {
+                Some(r) if !arg.contains('#') => out.push(format!("{arg}:{r}")),
+                _ => out.push(arg.clone()),
+            }
+        }
+    }
+    out
+}
+
 const SLICE_SPECS: &[FlagSpec] = &[
     FlagSpec::usize_range("context", Some('C'), Some("context"), 0, usize::MAX),
     FlagSpec::flag("no_line_number", Some('N'), Some("no-line-number")),
@@ -2246,7 +2292,8 @@ pub(crate) fn run_slice_sync(
     cwd: &Path,
     ctx: &ExecCtx,
 ) -> (i32, String, String) {
-    let parsed = match PosixArgParser::parse("slice", SLICE_SPECS, args, ParseOptions::default()) {
+    let args = slice_specs_from_loose_args(args);
+    let parsed = match PosixArgParser::parse("slice", SLICE_SPECS, &args, ParseOptions::default()) {
         Ok(p) => p,
         Err(e) => return (1, String::new(), format!("{e}\n")),
     };
@@ -3204,6 +3251,24 @@ mod tests {
         assert_eq!(code, 1);
         assert!(err.contains("slice: invalid spec 'f.txt:1-2,'"), "{err}");
         assert!(err.contains("slice: missing.txt:"), "{err}");
+        // The forms known from other tools mean the same as `file:start-end`.
+        for (args, want) in [
+            (&["f.txt", "2", "4"][..], &["f.txt:2-4"][..]),
+            (&["f.txt", "2-4"], &["f.txt:2-4"]),
+            (&["f.txt", "2:4"], &["f.txt:2-4"]),
+            (&["f.txt", "1-2,5"], &["f.txt:1-2,5"]),
+            (&["-n", "2-4", "f.txt"], &["f.txt:2-4"]),
+            (&["-n", "f.txt:2-4"], &["f.txt:2-4"]),
+            (&["-C", "1", "f.txt", "5", "a,b.txt", "1", "2"], &["-C", "1", "f.txt:5", "a,b.txt:1-2"]),
+            (&["f.txt:1-2", "9"], &["f.txt:1-2", "9"]),
+            (&["f.txt"], &["f.txt"]),
+            (&["f.txt#main", "x.rs"], &["f.txt#main", "x.rs"]),
+        ] {
+            let owned: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+            assert_eq!(slice_specs_from_loose_args(&owned), want, "{args:?}");
+        }
+        assert_eq!(run(&["f.txt", "2", "4"]), run(&["f.txt:2-4"]));
+
         assert_eq!(out, "==> f.txt:10-20 (of 20) <==\n10: line10\n11: line11\n12: line12\n13: line13\n14: line14\n15: line15\n16: line16\n17: line17\n18: line18\n19: line19\n20: line20\n");
 
         let _ = fs::remove_dir_all(&base);
