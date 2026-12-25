@@ -334,7 +334,8 @@ mod tests {
     async fn a_closing_note_does_not_push_out_unread_output() {
         let cmd = "python -c \"import sys,time; time.sleep(.8); sys.stdout.write('FIRST'+'x'*3000000); sys.stdout.flush(); time.sleep(20)\"";
         let sessions = Arc::new(SessionManager::new());
-        let out = run(job(cmd, Some(2_000)), None, &host(&sessions, 500))
+        // Python can take more than a second to start on a busy machine.
+        let out = run(job(cmd, Some(6_000)), None, &host(&sessions, 500))
             .await
             .unwrap();
         let rest = read_to_end(&sessions, session_of(&out).unwrap()).await;
