@@ -22,7 +22,7 @@ use serde::Deserialize;
 
 use crate::{hash_ops, web};
 
-const RELEASES_LATEST_URL: &str = "https://api.github.com/repos/QwinkleTee/fastsh/releases/latest";
+const RELEASES_LATEST_URL: &str = "https://api.github.com/repos/Varp0s/fastsh/releases/latest";
 const MAX_METADATA_BYTES: usize = 512 * 1024;
 const MAX_BINARY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
@@ -411,7 +411,7 @@ pub async fn run_update(check_only: bool) -> Result<String, String> {
 
     if check_only {
         let link = if release.html_url.is_empty() {
-            format!("https://github.com/QwinkleTee/fastsh/releases/tag/{}", release.tag_name)
+            format!("https://github.com/Varp0s/fastsh/releases/tag/{}", release.tag_name)
         } else {
             release.html_url
         };
