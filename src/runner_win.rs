@@ -549,14 +549,20 @@ mod git_bash {
         (!units.is_empty() && !units.contains(&0)).then(|| OsString::from_wide(units))
     }
 
+    /// Whether the WSL `bash.exe` launcher, which opens the default distribution, can work.
     fn has_wsl_distribution() -> bool {
-        registry_value(
-            HKEY_CURRENT_USER,
-            r"Software\Microsoft\Windows\CurrentVersion\Lxss",
-            "DefaultDistribution",
-            0,
-        )
-        .is_some()
+        const LXSS: &str = r"Software\Microsoft\Windows\CurrentVersion\Lxss";
+        registry_value(HKEY_CURRENT_USER, LXSS, "DefaultDistribution", 0).is_some_and(|id| {
+            let key = format!(r"{LXSS}\{}", id.to_string_lossy());
+            registry_value(HKEY_CURRENT_USER, &key, "DistributionName", 0)
+                .is_none_or(|name| !is_docker_distribution(&name))
+        })
+    }
+
+    /// Docker Desktop's internal distributions contain no bash.
+    fn is_docker_distribution(name: &OsStr) -> bool {
+        name.eq_ignore_ascii_case("docker-desktop")
+            || name.eq_ignore_ascii_case("docker-desktop-data")
     }
 
     fn is_wsl_launcher(path: &Path) -> bool {
@@ -753,6 +759,18 @@ mod git_bash {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn docker_desktop_is_not_a_wsl_with_bash() {
+            for (name, docker) in [
+                ("docker-desktop", true),
+                ("Docker-Desktop-Data", true),
+                ("Ubuntu", false),
+                ("docker-desktop-dev", false),
+            ] {
+                assert_eq!(is_docker_distribution(OsStr::new(name)), docker, "{name}");
+            }
+        }
 
         #[test]
         fn tools_come_from_the_installation_directories_only() {
