@@ -2795,6 +2795,17 @@ fn is_existence_probe(seg: &str) -> bool {
 
 /// Every command segment of `cmd` that has a built-in equivalent, as `"<verb>:<built-in>"` keys.
 pub(crate) fn replaceable_invocations(cmd: &str) -> Vec<String> {
+    // A script that starts with a cmdlet runs in PowerShell as a whole.
+    let first = cmd.split_whitespace().next().unwrap_or_default().to_ascii_lowercase();
+    if matches!(
+        first.as_str(),
+        "get-content" | "get-childitem" | "select-string" | "test-path" | "get-command"
+    ) {
+        return powershell_replacement(&["-Command".to_string(), cmd.to_string()])
+            .map(|builtin| format!("{first}:{builtin}"))
+            .into_iter()
+            .collect();
+    }
     split_unquoted_commands(cmd)
         .iter()
         .filter(|seg| !is_existence_probe(seg))
@@ -6520,6 +6531,13 @@ mod tests {
         one("pwsh -c \"Get-Content a.json | ConvertFrom-Json\"", "pwsh:jq");
         one("powershell -ExecutionPolicy Bypass -Command \"Get-ChildItem -Recurse\"", "powershell:fd");
         one("powershell \"Get-Content a.txt\"", "powershell:cat");
+        // The same cmdlets without the wrapper
+        one("Get-Content a.txt", "get-content:cat");
+        one("Get-ChildItem -Recurse src", "get-childitem:fd");
+        one("Select-String -Pattern foo -Path a.txt", "select-string:rg");
+        one("Get-Command git", "get-command:which");
+        one("Get-Content a.json | ConvertFrom-Json", "get-content:jq");
+        assert!(repl("Get-ChildItem | ForEach-Object { Remove-Item $_ }").is_empty());
         // python json one-liners
         one("python -m json.tool a.json", "python:jq");
         one("python -m json.tool --indent 2 --sort-keys a.json", "python:jq");

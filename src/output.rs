@@ -935,9 +935,64 @@ fn is_passing_test_line_buf(trimmed: &str, lower_buf: &mut String) -> bool {
     is_passing_test_shape(trimmed, lower_buf.as_str())
 }
 
+/// Whether `line` underlines the columns of a table: `----  ------`.
+fn is_column_rule(line: &str) -> bool {
+    line.bytes().all(|b| matches!(b, b'-' | b' '))
+        && line.split_whitespace().filter(|run| run.len() > 1).count() > 1
+}
+
+/// Tables such as those of PowerShell's `Format-Table` are padded to the width of the console.
+/// Drops their rule, and each character column that is empty in every row beyond the second one
+/// in line. So columns stay aligned and an empty cell stays visible.
+fn squeeze_tables(input: &str) -> Cow<'_, str> {
+    if !input.lines().any(is_column_rule) {
+        return Cow::Borrowed(input);
+    }
+    let lines: Vec<&str> = input.lines().collect();
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    while i < lines.len() {
+        let is_table = !lines[i].trim().is_empty()
+            && !lines[i].contains('\t')
+            && lines.get(i + 1).is_some_and(|next| is_column_rule(next));
+        if !is_table {
+            out.push(lines[i].to_string());
+            i += 1;
+            continue;
+        }
+        let end = (i + 2..lines.len())
+            .find(|&at| lines[at].trim().is_empty())
+            .unwrap_or(lines.len());
+        let mut used: Vec<bool> = Vec::new();
+        for line in &lines[i..end] {
+            for (at, c) in line.trim_end().chars().enumerate() {
+                if used.len() <= at {
+                    used.resize(at + 1, false);
+                }
+                used[at] |= c != ' ';
+            }
+        }
+        let keep = |at: usize| used[at] || (at > 0 && !used[at - 1] && (at < 2 || used[at - 2]))
+            || (at > 0 && used[at - 1]);
+        for (at, line) in lines[i..end].iter().enumerate() {
+            if at != 1 {
+                let row = line.trim_end().chars().enumerate();
+                out.push(row.filter(|(at, _)| keep(*at)).map(|(_, c)| c).collect());
+            }
+        }
+        i = end;
+    }
+    let mut joined = out.join("\n");
+    if input.ends_with('\n') {
+        joined.push('\n');
+    }
+    Cow::Owned(joined)
+}
+
 /// Deterministic CLI noise compressor: folds verbose build/test chatter and exact duplicates
 /// while preserving 100% of failure/error/panic diagnostics.
 pub fn fold_compact(input: &str) -> String {
+    let input = &*squeeze_tables(input);
     let raw_lines: Vec<&str> = input.lines().collect();
     if raw_lines.is_empty() {
         return String::new();
@@ -4597,6 +4652,21 @@ mod tests {
             !rendered.contains("warning(s) folded"),
             "warnings folded despite preserve_warnings:\n{rendered}"
         );
+    }
+
+    #[test]
+    fn fold_compact_squeezes_tables_and_keeps_empty_cells() {
+        let wide = "\nName             Status      Id\n----             ------      --\nSpooler          Running   4120\nvery long name               12\nx                Stopped       \n\nafter   the   table\n";
+        let want = "\nName            Status     Id\nSpooler         Running  4120\nvery long name             12\nx               Stopped\n\nafter   the   table\n";
+        assert_eq!(fold_compact(wide), want);
+        for same in [
+            "a   b\n-----\nc   d\n",
+            "| a    | b |\n|------|---|\n| 1    | 2 |\n",
+            "-- --\n",
+            "x = 1\n\n--  --\ny     = 2\n",
+        ] {
+            assert_eq!(fold_compact(same), same);
+        }
     }
 
     #[test]
