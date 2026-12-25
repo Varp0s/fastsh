@@ -229,6 +229,7 @@ mcp add fastsh --command '<FASTSH_EXE>' --args 'mcp'
 | --- | --- | --- |
 | `FASTSH_ROOT` | Workspace root fence for built-in FS ops + `cwd` (same as `--root`; not an OS sandbox) | `C:\my\repo` |
 | `FASTSH_NO_BUILTIN` | Bypass named built-ins (`awk,jq`) or all (`1`/`*`) to external `PATH` binaries | `awk,jq` |
+| `FASTSH_DENY` | Commands to refuse, separated by `;`, with `*` and `?` (see `SECURITY.md`; a guard against mistakes, not a sandbox) | `rm -rf *; git push*` |
 | `FASTSH_MAX_OUTPUT_BYTES` | Override caps (`16384` `run` / `8800` `run_batch`, `0` disables) | `12000` |
 | `FASTSH_FALLBACK_ENCODING` | Fallback encoding for non-UTF-8 files (`rg` / `iconv`, e.g. `cp932`, `utf-16le`) | `cp932` |
 | `FASTSH_NO_CACHE` | Disable the 64 MB RAM workspace cache (`1`/`true`/`yes`) | `1` |

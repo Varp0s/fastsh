@@ -5314,6 +5314,9 @@ async fn try_direct_external(
     if name.is_empty() {
         return Ok(None);
     }
+    if let Some(why) = super::deny::refuse(std::iter::once(name).chain(args)) {
+        return Ok(Some(quick_error_output(start, &why, 126)));
+    }
     let lower = name.to_ascii_lowercase();
     if is_reserved_shell_command(&lower) || name.eq_ignore_ascii_case(MULTI_REDIR_INTERNAL) {
         return Ok(None);
@@ -7354,6 +7357,14 @@ fn dispatch_subcommand_inner(
     ctx: &ExecCtx,
     stdin_opt: Option<ShellPipeReader>,
 ) -> DispatchCapture {
+    let words = std::iter::once(cmd_name).chain(args.iter().map(String::as_str));
+    if let Some(why) = super::deny::refuse(words) {
+        return DispatchCapture::Text {
+            code: 126,
+            stdout: String::new(),
+            stderr: format!("{why}\n"),
+        };
+    }
     let lower = cmd_name.to_ascii_lowercase();
     if let Some(spec) = BUILTIN_REGISTRY.iter().find(|b| b.name == lower) {
         if !is_builtin_opted_out_env(spec, Some(env), ctx.root.is_some()) {

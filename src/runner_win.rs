@@ -3083,6 +3083,10 @@ fn resolve_direct_launch(
     cwd: &Path,
     env: &HashMap<OsString, OsString>,
 ) -> Result<(PathBuf, Vec<u16>), String> {
+    let words = std::iter::once(program.as_os_str()).chain(args.iter().map(OsString::as_os_str));
+    if let Some(why) = crate::shell::deny::refuse(words.map(OsStr::to_string_lossy)) {
+        return Err(why);
+    }
     let ext = program
         .extension()
         .and_then(|e| e.to_str())
@@ -3115,6 +3119,9 @@ fn build_cmd_raw_launch(
 ) -> Result<(PathBuf, Vec<u16>), String> {
     if command.contains(['\0', '\r', '\n']) {
         return Err("raw cmd command contains unsupported control newline/NUL".to_string());
+    }
+    if let Some(why) = crate::shell::deny::refuse_script(command) {
+        return Err(why);
     }
     let comspec = resolve_comspec(env);
     if has_embedded_nul(comspec.as_os_str())

@@ -9756,6 +9756,11 @@ fn eval_simple_expanded(
 
     let cmd_name = expanded_args[0].as_str();
     let rest_args = &expanded_args[1..];
+    if let Some(why) = super::deny::refuse(expanded_args) {
+        sink.push_stderr(format!("{why}\n").as_bytes());
+        frame.last_status = 126;
+        return Ok(Flow::Next);
+    }
     if frame.state.xtrace {
         let plain = |c: char| c.is_ascii_alphanumeric() || "-_./:=,+@%".contains(c);
         let shown: Vec<String> = expanded_args
@@ -12973,6 +12978,13 @@ fn run_route(
     stdin: Option<&mut StdinCursor>,
     sink: &mut OutputBuf,
 ) -> Result<(), String> {
+    if let (Route::GitBash(_) | Route::Windows(_), Some(why)) =
+        (&route, super::deny::refuse_script(script))
+    {
+        sink.push_stderr(format!("{why}\n").as_bytes());
+        frame.last_status = 126;
+        return Ok(());
+    }
     match route {
         Route::Native(stmts) => {
             let flow = eval_stmt_list(&stmts, frame, stdin, sink)?;
