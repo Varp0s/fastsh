@@ -18,6 +18,7 @@ mod printf;
 mod runner_win;
 mod session;
 mod shell;
+mod store_apps;
 mod trigram_index;
 mod ui;
 mod update;

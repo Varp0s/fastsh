@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use crate::session::Stream;
 use crate::shell::OutputTap;
 
+use crate::store_apps::Strays;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, SetHandleInformation, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING,
     ERROR_OPERATION_ABORTED, GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT,
@@ -3343,7 +3344,7 @@ fn spawn_into_job_with_stdio(
     Ok((process, pid))
 }
 
-fn create_kill_on_close_job() -> Result<OwnedHandle, String> {
+pub(crate) fn create_kill_on_close_job() -> Result<OwnedHandle, String> {
     let job_raw = unsafe { CreateJobObjectW(null(), null()) };
     if job_raw.is_null() {
         return Err(format!("CreateJobObjectW failed: OS error {}", unsafe {
@@ -3915,8 +3916,12 @@ impl ManagedChild {
         let mut helper_handles: Vec<OwnedHandle> = Vec::new();
         let mut helper_end_at: Option<Instant> = None;
         let mut job_poll_at: Option<Instant> = None;
+        let mut strays = Strays::new(self.pid);
 
         loop {
+            if !job_zero && Instant::now() >= strays.next() {
+                strays.bring_back(&self.job);
+            }
             let pipes_done = stdout_slot.eof && stderr_slot.eof;
             if mode == ChildMode::Session && primary_exited && !job_zero {
                 let now = Instant::now();
@@ -3981,6 +3986,7 @@ impl ManagedChild {
                 zero_fallback_deadline,
                 helper_end_at,
                 job_poll_at.filter(|_| !job_zero),
+                (!job_zero).then(|| strays.next()),
             ]
                 .into_iter()
                 .flatten()
@@ -4048,6 +4054,9 @@ impl ManagedChild {
                             }
                         }
                         JOB_OBJECT_MSG_EXIT_PROCESS | JOB_OBJECT_MSG_ABNORMAL_EXIT_PROCESS => {
+                            if strays.had_store_app(msg_pid) {
+                                strays.bring_back(&self.job);
+                            }
                             if msg_pid == self.pid {
                                 if !primary_exited {
                                     primary_exited = true;
@@ -4059,6 +4068,9 @@ impl ManagedChild {
                                 helper_pids.remove(&msg_pid);
                             }
                         }
+                        // The message may be older than the last stray that was brought back.
+                        JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO
+                            if active_process_count(&self.job).is_some_and(|n| n > 0) => {}
                         JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO => {
                             job_zero = true;
                             helper_pids.clear();
@@ -4091,10 +4103,19 @@ impl ManagedChild {
             if !reaped_done {
                 reaped_helpers = count_non_console_helpers(&helper_pids);
             }
+            strays.bring_back(&self.job);
             unsafe {
                 TerminateJobObject(self.job.raw(), 124);
                 TerminateProcess(self.process.raw(), 124);
             }
+            // One that started in between. Its parent is gone now, so no other can follow.
+            strays.bring_back(&self.job);
+            terminate_job(&self.job, 124);
+        }
+        if left_open {
+            // Nobody in the job holds the output any more, so a process outside it does.
+            strays.bring_back(&self.job);
+            terminate_job(&self.job, 1);
         }
         if timed_out || left_open {
             stdout_slot.cancel_io();
@@ -4230,6 +4251,18 @@ pub(crate) fn active_process_count(job: &OwnedHandle) -> Option<u32> {
 
 /// Number of live processes in `job`, not counting the console hosts Windows adds.
 pub(crate) fn live_helper_count(job: &OwnedHandle) -> usize {
+    let (ids, unlisted) = job_processes(job);
+    let helpers = ids.into_iter().filter(|&pid| !is_ignored_or_exited_helper_pid(pid));
+    helpers.count() + unlisted
+}
+
+/// The IDs of the live processes in `job`.
+pub(crate) fn job_process_ids(job: &OwnedHandle) -> Vec<u32> {
+    job_processes(job).0
+}
+
+/// The IDs of the first 256 processes in `job`, and the number of the others.
+fn job_processes(job: &OwnedHandle) -> (Vec<u32>, usize) {
     // JOBOBJECT_BASIC_PROCESS_ID_LIST: two u32 counts, then the pointer-sized process IDs.
     const MAX_IDS: usize = 256;
     #[repr(C)]
@@ -4239,7 +4272,7 @@ pub(crate) fn live_helper_count(job: &OwnedHandle) -> usize {
         ids: [usize; MAX_IDS],
     }
     if !job.is_valid() {
-        return 0;
+        return (Vec::new(), 0);
     }
     let mut list = IdList {
         assigned: 0,
@@ -4258,11 +4291,7 @@ pub(crate) fn live_helper_count(job: &OwnedHandle) -> usize {
     }
     let listed = (list.listed as usize).min(MAX_IDS);
     let unlisted = (list.assigned as usize).saturating_sub(listed);
-    list.ids[..listed]
-        .iter()
-        .filter(|&&pid| !is_ignored_or_exited_helper_pid(pid as u32))
-        .count()
-        + unlisted
+    (list.ids[..listed].iter().map(|&pid| pid as u32).collect(), unlisted)
 }
 
 fn handle_pipe_packet(
