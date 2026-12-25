@@ -67,7 +67,31 @@ impl Drop for UiServerHandle {
     }
 }
 
+/// Takes the same time wherever the texts differ, so the answer does not tell how much was right.
+fn same_token(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |diff, (x, y)| diff | (x ^ y)) == 0
+}
+
 fn generate_csrf_token() -> String {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Security::Cryptography::{
+            BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        };
+        let mut buf = [0u8; 16];
+        // SAFETY: `buf` is writable for the length given, and the system generator takes no handle.
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status == 0 {
+            return buf.iter().map(|b| format!("{b:02x}")).collect();
+        }
+    }
     let mix = |seed: u64| -> u64 {
         let mut h = RandomState::new().build_hasher();
         h.write_u64(seed);
@@ -1087,8 +1111,7 @@ fn serve_loop(listener: TcpListener, state: Arc<UiServerState>) {
         let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
-        if state.active.load(Ordering::SeqCst) < MAX_CONCURRENT_CONNS {
-            state.active.fetch_add(1, Ordering::SeqCst);
+        if state.active.fetch_add(1, Ordering::SeqCst) < MAX_CONCURRENT_CONNS {
             let active_c = state.active.clone();
             let state_c = state.clone();
             thread::spawn(move || {
@@ -1096,6 +1119,7 @@ fn serve_loop(listener: TcpListener, state: Arc<UiServerState>) {
                 handle_connection(&mut stream, &state_c);
             });
         } else {
+            state.active.fetch_sub(1, Ordering::SeqCst);
             let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
             write_response(
                 &mut stream,
@@ -1184,10 +1208,13 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, &'static s
         }
     }
 
-    let content_len: usize = headers
-        .get("content-length")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0);
+    if headers.contains_key("transfer-encoding") {
+        return Err("transfer-encoding is not supported");
+    }
+    let content_len: usize = match headers.get("content-length") {
+        Some(v) => v.parse().map_err(|_| "invalid content-length")?,
+        None => 0,
+    };
     if content_len > MAX_BODY_BYTES {
         return Err("body too large");
     }
@@ -1269,7 +1296,7 @@ fn handle_connection(stream: &mut TcpStream, state: &UiServerState) {
 
     if req.method == "POST" {
         let supplied = req.headers.get("x-fastsh-token").map(String::as_str);
-        if supplied != Some(state.csrf_token.as_str()) {
+        if !supplied.is_some_and(|token| same_token(token, &state.csrf_token)) {
             write_response(
                 stream,
                 403,
@@ -1385,7 +1412,7 @@ fn handle_connection(stream: &mut TcpStream, state: &UiServerState) {
                     write_response(stream, 200, "OK", "application/json", &json)
                 }
                 Err(e) => {
-                    let msg = format!("{{\"error\":\"{}\"}}", e);
+                    let msg = serde_json::json!({ "error": e.to_string() }).to_string();
                     write_response(stream, 500, "Internal Server Error", "application/json", msg.as_bytes());
                 }
             }
@@ -1639,6 +1666,21 @@ mod tests {
             &format!("POST /api/alerts/clear HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Fastsh-Token: wrong\r\nContent-Length: 0\r\n\r\n"),
         );
         assert_eq!(code_bad_tok, 403);
+
+        // A token of the right length must be right in full.
+        let near = format!("{}x", &srv.token[..srv.token.len() - 1]);
+        for (header, want) in [
+            (format!("X-Fastsh-Token: {near}\r\nContent-Length: 0"), 403),
+            (format!("X-Fastsh-Token: {}\r\nTransfer-Encoding: chunked", srv.token), 400),
+            (format!("X-Fastsh-Token: {}\r\nContent-Length: +-1", srv.token), 400),
+        ] {
+            let (status, _) = send_raw_http(
+                srv.addr,
+                &format!("POST /api/alerts/clear HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{header}\r\n\r\n"),
+            );
+            assert_eq!(status, want, "{header}");
+        }
+        assert_eq!(srv.token.len(), 32);
 
         // Root HTML omits wildcard CORS & embeds the CSRF token
         let (code_html, html_body) = send_raw_http(
