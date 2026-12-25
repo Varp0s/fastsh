@@ -3,7 +3,7 @@
 Guidance for **Claude Code** and **Claude Desktop** when using `fastsh` or editing this repo.
 
 - **Batch parallel checks into one `run_batch` call** (`cwd` + `cmds`, default `8,800 B` cap, or `jobs` DAG via `$OUT_<id>` / `$FILE_<id>`).
-- **Use zero-spawn built-ins instead of `python -c`:** `rg --counts`, `rg -N -I`, `fd -H --no-ignore -t f`, `fd -e py . | xargs wc -l | grep -v ' total$' | sort -rn` (filter `total` chunk lines), `outline`, `slice file:A-B`, `awk`, `jq`, `sed`, `diff`, `compact`, `tree`, `seq`, `tac`, `base64`, `timeout N cmd`. Brace groups `{ a; b; }` (run as subshells) and `<<EOF` heredocs are accepted. `for NAME in`, `while`, `until`, `if`/`elif`/`else`, `case`, `break`/`continue`, `read` and simple `[[ ]]` tests work (sequential: keep `run_batch` for independent parallel fan-out); `select`, shell functions, C-style `for ((...))`, `for NAME; do` and `[[ =~ ]]` are parse errors.
+- **Use zero-spawn built-ins instead of `python -c`:** `rg --counts`, `rg -N -I`, `fd -H --no-ignore -t f`, `fd -e py . | xargs wc -l | grep -v ' total$' | sort -rn` (filter `total` chunk lines), `outline`, `slice file:A-B`, `awk`, `jq`, `sed`, `diff`, `compact`, `tac`, `base64`, `tree`.
 - **Read web docs in 2 steps:** `fetch <url>` for the `L...` structural map (1-hour cache), then `--query`, `--section`, `--find`, or `--lines A-B` (< 10 ms; `--fresh` bypasses cache).
 - **Use `session`** (`start` / `read` / `write` / `kill`) for background servers and watchers.
 
