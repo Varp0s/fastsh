@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use crate::session::Stream;
 use crate::shell::OutputTap;
 
+use crate::store_apps::Strays;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, SetHandleInformation, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING,
     ERROR_OPERATION_ABORTED, GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT,
@@ -396,7 +397,11 @@ pub fn with_interpreter(
         program = words.find(|word| *word != "-S").unwrap_or("bash");
     }
     let name = base(program);
-    let mut found = resolve_executable(OsStr::new(&name), cwd, env);
+    let mut found = match name.as_str() {
+        // The script has a Windows path, which the Bash of WSL cannot open.
+        "bash" => git_bash::resolve(OsStr::new("bash"), env, || false),
+        _ => resolve_executable(OsStr::new(&name), cwd, env),
+    };
     if found.is_err() && name == "python3" {
         found = resolve_executable(OsStr::new("python"), cwd, env);
     }
@@ -503,7 +508,7 @@ pub fn resolve_executable(
     env: &HashMap<OsString, OsString>,
 ) -> Result<PathBuf, String> {
     if cmd_name.eq_ignore_ascii_case("bash") || cmd_name.eq_ignore_ascii_case("bash.exe") {
-        return git_bash::resolve(cmd_name, env);
+        return git_bash::resolve(cmd_name, env, git_bash::has_wsl_distribution);
     }
     resolve_on_path(cmd_name, cwd, env)
 }
@@ -550,7 +555,7 @@ mod git_bash {
     }
 
     /// Whether the WSL `bash.exe` launcher, which opens the default distribution, can work.
-    fn has_wsl_distribution() -> bool {
+    pub(super) fn has_wsl_distribution() -> bool {
         const LXSS: &str = r"Software\Microsoft\Windows\CurrentVersion\Lxss";
         registry_value(HKEY_CURRENT_USER, LXSS, "DefaultDistribution", 0).is_some_and(|id| {
             let key = format!(r"{LXSS}\{}", id.to_string_lossy());
@@ -721,9 +726,12 @@ mod git_bash {
             .find(|path| path.is_file() && local_file(path))
     }
 
+    /// `use_wsl` tells whether the WSL launcher counts like any other program on PATH. Otherwise
+    /// it is the last choice, after Git for Windows.
     pub(super) fn resolve(
         cmd: &OsStr,
         env: &HashMap<OsString, OsString>,
+        use_wsl: fn() -> bool,
     ) -> Result<PathBuf, String> {
         let dirs: Vec<_> = env
             .iter()
@@ -733,7 +741,7 @@ mod git_bash {
             .filter(|dir| dir.is_absolute())
             .collect();
         let exts = pathext_candidates(env);
-        select(cmd, &dirs, &exts, has_wsl_distribution, discover)
+        select(cmd, &dirs, &exts, use_wsl, discover)
     }
 
     fn select(
@@ -883,6 +891,38 @@ mod git_bash {
             assert_eq!(find("base64").unwrap(), git);
             fs::write(&own, []).unwrap();
             assert_eq!(find("base64").unwrap(), own);
+            fs::remove_dir_all(base).unwrap();
+        }
+
+        #[test]
+        fn a_bash_script_runs_in_git_bash_also_with_wsl_first_on_path() {
+            use super::super::with_interpreter;
+            use std::fs;
+            let Some(git) = discover(&[]) else {
+                eprintln!("skipping live check: Git for Windows not installed");
+                return;
+            };
+            let base = std::env::temp_dir().join(format!("fastsh_script_{}", std::process::id()));
+            let (wsl, own) = (base.join("System32"), base.join("own"));
+            for dir in [&wsl, &own] {
+                fs::create_dir_all(dir).unwrap();
+                fs::write(dir.join("bash.exe"), []).unwrap();
+            }
+            let run_by = |file: &str, line: &str, path: &Path| {
+                let script = base.join(file);
+                fs::write(&script, line).unwrap();
+                let env = HashMap::from([(OsString::from("PATH"), path.into())]);
+                with_interpreter(file, script, vec![], &base, &env).unwrap().0
+            };
+            for (file, line) in [
+                ("tool", "#!/bin/bash\n"),
+                ("tool", "#!/usr/bin/env bash\n"),
+                ("tool.sh", "echo\n"),
+            ] {
+                assert_eq!(run_by(file, line, &wsl), git, "{line}");
+                // Another Bash that the user put on PATH still counts.
+                assert_eq!(run_by(file, line, &own), own.join("bash.exe"), "{line}");
+            }
             fs::remove_dir_all(base).unwrap();
         }
 
@@ -3043,6 +3083,10 @@ fn resolve_direct_launch(
     cwd: &Path,
     env: &HashMap<OsString, OsString>,
 ) -> Result<(PathBuf, Vec<u16>), String> {
+    let words = std::iter::once(program.as_os_str()).chain(args.iter().map(OsString::as_os_str));
+    if let Some(why) = crate::shell::deny::refuse(words.map(OsStr::to_string_lossy)) {
+        return Err(why);
+    }
     let ext = program
         .extension()
         .and_then(|e| e.to_str())
@@ -3075,6 +3119,9 @@ fn build_cmd_raw_launch(
 ) -> Result<(PathBuf, Vec<u16>), String> {
     if command.contains(['\0', '\r', '\n']) {
         return Err("raw cmd command contains unsupported control newline/NUL".to_string());
+    }
+    if let Some(why) = crate::shell::deny::refuse_script(command) {
+        return Err(why);
     }
     let comspec = resolve_comspec(env);
     if has_embedded_nul(comspec.as_os_str())
@@ -3125,6 +3172,37 @@ pub fn spawn_cmd_raw(
 ) -> Result<SpawnedProcess, String> {
     let (comspec, cmdline_w) = build_cmd_raw_launch(command, env)?;
     spawn_win32_process(&comspec, cmdline_w, cwd, env)
+}
+
+/// The environment for an MSYS `awk` or `perl`, which start their commands with an `sh` that looks
+/// for `sort` and `ls` on PATH alone. The tools beside the program come first, as in Git Bash:
+/// Windows has its own `sort`.
+fn unix_tools_first(
+    program: &Path,
+    env: &HashMap<OsString, OsString>,
+) -> Option<HashMap<OsString, OsString>> {
+    let stem = program.file_stem()?.to_str()?.to_ascii_lowercase();
+    if !["awk", "gawk", "perl"].contains(&stem.as_str()) {
+        return None;
+    }
+    let tools = program.parent()?;
+    if !tools.join("msys-2.0.dll").is_file() {
+        return None;
+    }
+    let mut changed = env.clone();
+    let key = env
+        .keys()
+        .find(|k| k.to_string_lossy().eq_ignore_ascii_case("PATH"))
+        .cloned()
+        .unwrap_or_else(|| OsString::from("PATH"));
+    let path = changed.entry(key).or_default();
+    let mut dirs = tools.as_os_str().to_os_string();
+    if !path.is_empty() {
+        dirs.push(";");
+        dirs.push(&*path);
+    }
+    *path = dirs;
+    Some(changed)
 }
 
 struct ChildStdioHandles {
@@ -3197,7 +3275,7 @@ fn spawn_into_job_with_stdio(
         );
         Cow::Owned(cloned)
     } else {
-        Cow::Borrowed(env)
+        unix_tools_first(actual_prog, env).map_or(Cow::Borrowed(env), Cow::Owned)
     };
 
     let app_w = to_wide_null(actual_prog.as_os_str());
@@ -3273,7 +3351,7 @@ fn spawn_into_job_with_stdio(
     Ok((process, pid))
 }
 
-fn create_kill_on_close_job() -> Result<OwnedHandle, String> {
+pub(crate) fn create_kill_on_close_job() -> Result<OwnedHandle, String> {
     let job_raw = unsafe { CreateJobObjectW(null(), null()) };
     if job_raw.is_null() {
         return Err(format!("CreateJobObjectW failed: OS error {}", unsafe {
@@ -3845,8 +3923,12 @@ impl ManagedChild {
         let mut helper_handles: Vec<OwnedHandle> = Vec::new();
         let mut helper_end_at: Option<Instant> = None;
         let mut job_poll_at: Option<Instant> = None;
+        let mut strays = Strays::new(self.pid);
 
         loop {
+            if !job_zero && Instant::now() >= strays.next() {
+                strays.bring_back(&self.job);
+            }
             let pipes_done = stdout_slot.eof && stderr_slot.eof;
             if mode == ChildMode::Session && primary_exited && !job_zero {
                 let now = Instant::now();
@@ -3911,6 +3993,7 @@ impl ManagedChild {
                 zero_fallback_deadline,
                 helper_end_at,
                 job_poll_at.filter(|_| !job_zero),
+                (!job_zero).then(|| strays.next()),
             ]
                 .into_iter()
                 .flatten()
@@ -3978,6 +4061,9 @@ impl ManagedChild {
                             }
                         }
                         JOB_OBJECT_MSG_EXIT_PROCESS | JOB_OBJECT_MSG_ABNORMAL_EXIT_PROCESS => {
+                            if strays.had_store_app(msg_pid) {
+                                strays.bring_back(&self.job);
+                            }
                             if msg_pid == self.pid {
                                 if !primary_exited {
                                     primary_exited = true;
@@ -3989,6 +4075,9 @@ impl ManagedChild {
                                 helper_pids.remove(&msg_pid);
                             }
                         }
+                        // The message may be older than the last stray that was brought back.
+                        JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO
+                            if active_process_count(&self.job).is_some_and(|n| n > 0) => {}
                         JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO => {
                             job_zero = true;
                             helper_pids.clear();
@@ -4021,10 +4110,19 @@ impl ManagedChild {
             if !reaped_done {
                 reaped_helpers = count_non_console_helpers(&helper_pids);
             }
+            strays.bring_back(&self.job);
             unsafe {
                 TerminateJobObject(self.job.raw(), 124);
                 TerminateProcess(self.process.raw(), 124);
             }
+            // One that started in between. Its parent is gone now, so no other can follow.
+            strays.bring_back(&self.job);
+            terminate_job(&self.job, 124);
+        }
+        if left_open {
+            // Nobody in the job holds the output any more, so a process outside it does.
+            strays.bring_back(&self.job);
+            terminate_job(&self.job, 1);
         }
         if timed_out || left_open {
             stdout_slot.cancel_io();
@@ -4160,6 +4258,18 @@ pub(crate) fn active_process_count(job: &OwnedHandle) -> Option<u32> {
 
 /// Number of live processes in `job`, not counting the console hosts Windows adds.
 pub(crate) fn live_helper_count(job: &OwnedHandle) -> usize {
+    let (ids, unlisted) = job_processes(job);
+    let helpers = ids.into_iter().filter(|&pid| !is_ignored_or_exited_helper_pid(pid));
+    helpers.count() + unlisted
+}
+
+/// The IDs of the live processes in `job`.
+pub(crate) fn job_process_ids(job: &OwnedHandle) -> Vec<u32> {
+    job_processes(job).0
+}
+
+/// The IDs of the first 256 processes in `job`, and the number of the others.
+fn job_processes(job: &OwnedHandle) -> (Vec<u32>, usize) {
     // JOBOBJECT_BASIC_PROCESS_ID_LIST: two u32 counts, then the pointer-sized process IDs.
     const MAX_IDS: usize = 256;
     #[repr(C)]
@@ -4169,7 +4279,7 @@ pub(crate) fn live_helper_count(job: &OwnedHandle) -> usize {
         ids: [usize; MAX_IDS],
     }
     if !job.is_valid() {
-        return 0;
+        return (Vec::new(), 0);
     }
     let mut list = IdList {
         assigned: 0,
@@ -4188,11 +4298,7 @@ pub(crate) fn live_helper_count(job: &OwnedHandle) -> usize {
     }
     let listed = (list.listed as usize).min(MAX_IDS);
     let unlisted = (list.assigned as usize).saturating_sub(listed);
-    list.ids[..listed]
-        .iter()
-        .filter(|&&pid| !is_ignored_or_exited_helper_pid(pid as u32))
-        .count()
-        + unlisted
+    (list.ids[..listed].iter().map(|&pid| pid as u32).collect(), unlisted)
 }
 
 fn handle_pipe_packet(

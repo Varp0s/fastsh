@@ -1,4 +1,5 @@
 mod batch;
+pub(crate) mod deny;
 mod exec;
 pub(crate) mod fence;
 mod fs_ops;

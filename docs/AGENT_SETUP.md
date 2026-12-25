@@ -19,6 +19,9 @@
 .\fastsh-windows-x86_64.exe install --root C:\my\repo --with-rules
 .\fastsh-windows-x86_64.exe install --no-copy --with-rules          # keep current exe in place (auto-enabled for Scoop/winget)
 .\fastsh-windows-x86_64.exe install --binary C:\tools\fastsh.exe    # register an explicit fastsh binary path
+
+# Print the MCP entries to paste by hand and write nothing; --only also takes agents that are not on this PC
+.\fastsh-windows-x86_64.exe install --print-config --only codex --with-rules
 ```
 
 Restart your client (or reload MCP servers), then run `fastsh doctor`.
@@ -226,6 +229,7 @@ mcp add fastsh --command '<FASTSH_EXE>' --args 'mcp'
 | --- | --- | --- |
 | `FASTSH_ROOT` | Workspace root fence for built-in FS ops + `cwd` (same as `--root`; not an OS sandbox) | `C:\my\repo` |
 | `FASTSH_NO_BUILTIN` | Bypass named built-ins (`awk,jq`) or all (`1`/`*`) to external `PATH` binaries | `awk,jq` |
+| `FASTSH_DENY` | Commands to refuse, separated by `;`, with `*` and `?` (see `SECURITY.md`; a guard against mistakes, not a sandbox) | `rm -rf *; git push*` |
 | `FASTSH_MAX_OUTPUT_BYTES` | Override caps (`16384` `run` / `8800` `run_batch`, `0` disables) | `12000` |
 | `FASTSH_FALLBACK_ENCODING` | Fallback encoding for non-UTF-8 files (`rg` / `iconv`, e.g. `cp932`, `utf-16le`) | `cp932` |
 | `FASTSH_NO_CACHE` | Disable the 64 MB RAM workspace cache (`1`/`true`/`yes`) | `1` |

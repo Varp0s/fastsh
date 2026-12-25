@@ -13,7 +13,7 @@ use deno_task_shell::ShellPipeReader;
 use grep_matcher::{Captures as _, Matcher as _};
 
 use crate::args::{ParseOptions, PosixArgParser};
-use crate::builtins_text::{run_printf_sync, COMPACT_SPECS, CUT_SPECS, FOLD_SPECS, NL_SPECS};
+use crate::builtins_text::{run_printf_sync, COMPACT_SPECS, CUT_SPECS, NL_SPECS};
 use crate::encoding::ICONV_SPECS;
 use crate::hash_ops::HASH_FLAGS;
 use crate::runner_win::{self, ChildHooks, ChildMode, ManagedChild, OwnedHandle, PipeSink};
@@ -2792,6 +2792,7 @@ fn is_cmd_form<'a>(name: &str, mut args: impl Iterator<Item = &'a str>) -> bool 
     }
 }
 
+/// Also true for `$x = 1` and `[Type]::Member`: Bash reads them as the name of a command.
 fn may_be_for_windows(stmts: &[Stmt]) -> bool {
     fn any_cmd_form(stmt: &Stmt) -> bool {
         match stmt {
@@ -2805,7 +2806,13 @@ fn may_be_for_windows(stmts: &[Stmt]) -> bool {
                     SimpleItem::Word(w) => w.as_str(),
                     SimpleItem::ProcSub(_) => "",
                 });
-                words.next().is_some_and(|name| is_cmd_form(name, words))
+                words.next().is_some_and(|name| {
+                    if name.starts_with(['$', '[']) {
+                        let next = words.next().unwrap_or("");
+                        return route_win::is_powershell_expression(&name.to_ascii_lowercase(), next);
+                    }
+                    is_cmd_form(name, words)
+                })
             }
             _ => false,
         }
@@ -5642,6 +5649,26 @@ fn replace_pattern(
     out
 }
 
+/// `${PWD##*/}` and similar: the folder is stored with `\`, so an operator that looks for `/` gets
+/// it with `/`. `None` when that finds nothing either.
+fn transform_folder(
+    val: &str,
+    op: &str,
+    frame: &mut PlanFrame,
+    sink: &mut OutputBuf,
+) -> Result<Option<String>, String> {
+    let looks_for_slash = match op.as_bytes().first() {
+        Some(b'#' | b'%') => op.contains('/'),
+        Some(b'/') => op.contains("\\/"),
+        _ => false,
+    };
+    if !looks_for_slash || !val.contains('\\') {
+        return Ok(None);
+    }
+    let slashed = val.replace('\\', "/");
+    Ok(transform_value(&slashed, op, frame, sink)?.filter(|new| *new != slashed))
+}
+
 /// Applies an operator that turns one value into another; `None` when `op` is not one.
 fn transform_value(
     val: &str,
@@ -5954,6 +5981,11 @@ fn eval_param_outcome<'a>(
         let chars: Vec<char> = val.chars().collect();
         let range = eval_slice_range(spec, chars.len(), frame, sink)?;
         return Ok(ParamOutcome::Scalar(chars[range].iter().collect()));
+    }
+    if subscript.is_none() && matches!(name.as_str(), "PWD" | "OLDPWD") {
+        if let Some(v) = transform_folder(&val, op, frame, sink)? {
+            return Ok(ParamOutcome::Scalar(v));
+        }
     }
     match transform_value(&val, op, frame, sink)? {
         Some(v) => Ok(ParamOutcome::Scalar(v)),
@@ -9724,6 +9756,11 @@ fn eval_simple_expanded(
 
     let cmd_name = expanded_args[0].as_str();
     let rest_args = &expanded_args[1..];
+    if let Some(why) = super::deny::refuse(expanded_args) {
+        sink.push_stderr(format!("{why}\n").as_bytes());
+        frame.last_status = 126;
+        return Ok(Flow::Next);
+    }
     if frame.state.xtrace {
         let plain = |c: char| c.is_ascii_alphanumeric() || "-_./:=,+@%".contains(c);
         let shown: Vec<String> = expanded_args
@@ -10835,9 +10872,7 @@ fn cmd_actually_reads_stdin(cmd_name: &str, rest_args: &[String]) -> bool {
             !parsed.has("help") && operands_need_stdin(&parsed.into_positionals())
         }
         "fold" => {
-            let Ok(parsed) =
-                PosixArgParser::parse("fold", FOLD_SPECS, rest_args, ParseOptions::default())
-            else {
+            let Ok(parsed) = crate::builtins_text::parse_fold(rest_args) else {
                 return true;
             };
             !parsed.has("help") && operands_need_stdin(&parsed.into_positionals())
@@ -12943,6 +12978,13 @@ fn run_route(
     stdin: Option<&mut StdinCursor>,
     sink: &mut OutputBuf,
 ) -> Result<(), String> {
+    if let (Route::GitBash(_) | Route::Windows(_), Some(why)) =
+        (&route, super::deny::refuse_script(script))
+    {
+        sink.push_stderr(format!("{why}\n").as_bytes());
+        frame.last_status = 126;
+        return Ok(());
+    }
     match route {
         Route::Native(stmts) => {
             let flow = eval_stmt_list(&stmts, frame, stdin, sink)?;
@@ -13427,6 +13469,10 @@ mod tests {
             ("type sub\\in.txt", "alpha\nbeta\n", "via cmd.exe"),
             ("dir /b sub\\in.txt", "in.txt\n", "via cmd.exe"),
             ("Get-Content sub\\in.txt", "alpha\nbeta\n", "via PowerShell"),
+            ("$x = 'a,b'; $x.Split(',')[1]", "b\n", "via PowerShell"),
+            ("echo hi; $n=1; $n += 4; $n", "hi\n5\n", "via PowerShell"),
+            ("[math]::Max(3, 7)", "7\n", "via PowerShell"),
+            ("[Environment]::NewLine.Length", "2\n", "via PowerShell"),
             (
                 "copy sub\\in.txt b.txt >nul & type b.txt",
                 "alpha\nbeta\n",
@@ -13460,6 +13506,11 @@ mod tests {
             "set a=1",
             "echo x > $null",
             "sort a.txt",
+            "x=echo; $x = 5",
+            "for c in echo; do $c = 5; done",
+            "set -- echo; $1 = 5",
+            "$CMD --opt=1",
+            "[abc]*",
         ] {
             assert!(
                 matches!(route(script, false, None), super::Route::Native(_)),

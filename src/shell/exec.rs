@@ -559,11 +559,15 @@ fn d_rm(
     _n: &str,
     args: &[String],
     cwd: &Path,
-    _env: &HashMap<OsString, OsString>,
+    env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
     _stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_rm_sync(args, cwd, ctx)
+    let recycle_env = env
+        .iter()
+        .find(|(k, _)| k.to_str().is_some_and(|s| s.eq_ignore_ascii_case("FASTSH_RM_RECYCLE")))
+        .map(|(_, v)| v.as_os_str());
+    run_rm_sync(args, cwd, recycle_env, ctx)
 }
 
 fn d_cp(
@@ -1302,6 +1306,7 @@ pub(super) fn check_unsupported_flag_for_fallback(name: &str, args: &[String]) -
             Some("rg: unsupported flag combination -M, -v and --replace".to_string())
         }
         Ok(parsed) if name == "rg" => super::search::rg_multiline(&parsed).err(),
+        Ok(parsed) if name == "grep" => super::search::grep_back_reference(&parsed),
         Ok(parsed) if name == "stat" => crate::builtins_text::stat_unsupported_format(&parsed),
         Ok(_) if name == "jq" => crate::builtins_code::jq_unsupported_filter_reason(args),
         Ok(parsed) if name == "touch" => crate::builtins_text::touch_unknown_date(&parsed),
@@ -5309,6 +5314,9 @@ async fn try_direct_external(
     if name.is_empty() {
         return Ok(None);
     }
+    if let Some(why) = super::deny::refuse(std::iter::once(name).chain(args)) {
+        return Ok(Some(quick_error_output(start, &why, 126)));
+    }
     let lower = name.to_ascii_lowercase();
     if is_reserved_shell_command(&lower) || name.eq_ignore_ascii_case(MULTI_REDIR_INTERNAL) {
         return Ok(None);
@@ -7349,6 +7357,14 @@ fn dispatch_subcommand_inner(
     ctx: &ExecCtx,
     stdin_opt: Option<ShellPipeReader>,
 ) -> DispatchCapture {
+    let words = std::iter::once(cmd_name).chain(args.iter().map(String::as_str));
+    if let Some(why) = super::deny::refuse(words) {
+        return DispatchCapture::Text {
+            code: 126,
+            stdout: String::new(),
+            stderr: format!("{why}\n"),
+        };
+    }
     let lower = cmd_name.to_ascii_lowercase();
     if let Some(spec) = BUILTIN_REGISTRY.iter().find(|b| b.name == lower) {
         if !is_builtin_opted_out_env(spec, Some(env), ctx.root.is_some()) {
