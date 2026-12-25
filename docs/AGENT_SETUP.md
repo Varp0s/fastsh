@@ -23,7 +23,7 @@
 
 Restart your client (or reload MCP servers), then run `fastsh doctor`.
 
-- **Enforced by `--with-rules`:** Writes task-based usage rules for Antigravity (`trigger: always_on`), Claude Code, Codex CLI, ZCode, DSH, Grok, Hermes (`SOUL.md`), OpenCode, Oh-My-Pi, Pi, OpenClaw (`workspace/AGENTS.md`), MiniMax Code, Kimi Code, Copilot CLI (`copilot-instructions.md`), CodeBuddy / WorkBuddy Code (`CODEBUDDY.md`), Qoder CLI, Strata (`data/agent/home/AGENTS.md`), AtomCode (`ATOMCODE.md`), and Crush (`CRUSH.md`), plus `PreToolUse` hooks/guards (`hooks.json`, `settings.json`, `.zcode/cli/config.json`, `fastsh-guard.mjs` + `cordis.patch.yml` for DSH/Strata, or `extensions/fastsh-guard.ts` for Oh-My-Pi/Pi) calling `fastsh hook <antigravity|claude-code|zcode|atomcode>` (or in-process guards for DSH/Strata/Oh-My-Pi/Pi) to prevent accidental PowerShell/Bash fallbacks. Rules and hooks are installed only when `fastsh` MCP is detected and configured for that host (`# allow-shell` guidance is emitted only when hooks are enabled), and hooks fail open (`ask` / `{}` / `{"action":"allow"}`) if `fastsh` MCP is unconfigured, on missing binary, daemons, `FASTSH_DISABLE_HOOK=1`, or commands containing `# allow-shell`.
+- **Enforced by `--with-rules`:** Writes task-based usage rules for Antigravity (`trigger: always_on`), Claude Code, Codex CLI, ZCode, DSH, Grok, Hermes (`SOUL.md`), OpenCode, Oh-My-Pi, Pi, OpenClaw (`workspace/AGENTS.md`), MiniMax Code, Kimi Code, Copilot CLI (`copilot-instructions.md`), CodeBuddy / WorkBuddy Code (`CODEBUDDY.md`), Qoder CLI, Strata (`data/agent/home/AGENTS.md`), AtomCode (`ATOMCODE.md`), and Crush (`CRUSH.md`), plus `PreToolUse` hooks/guards (`hooks.json`, `settings.json`, `.zcode/cli/config.json`, `fastsh-guard.mjs` + `cordis.patch.yml` for DSH/Strata, `opencode/plugins/fastsh-guard.js` for OpenCode v2, or `extensions/fastsh-guard.ts` for Oh-My-Pi/Pi) calling `fastsh hook <antigravity|claude-code|zcode|atomcode|opencode>` (or in-process guards for DSH/Strata/Oh-My-Pi/Pi) to prevent accidental PowerShell/Bash fallbacks. Rules and hooks are installed only when `fastsh` MCP is detected and configured for that host (`# allow-shell` guidance is emitted only when hooks are enabled), and hooks fail open (`ask` / `{}` / `{"action":"allow"}` / `{"decision":"allow"}`) if `fastsh` MCP is unconfigured, on missing binary, daemons, `FASTSH_DISABLE_HOOK=1`, or commands containing `# allow-shell`.
 - **Explicit self-update:** Run `fastsh update --check` to check for a newer GitHub release or `fastsh update` to download, verify against `SHA256SUMS.txt`, and swap in place (never runs automatically; refuses dev/Scoop/winget-managed paths).
 - **Clean uninstall:** Removes `fastsh` MCP entries, installed rules, `fastsh` hook entries, and the Start Menu shortcut (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\fastsh.lnk`):
   ```powershell
@@ -45,8 +45,10 @@ Paste into rules/instructions for Cursor, Windsurf, Codex CLI, Claude Desktop, o
 - Use zero-spawn built-ins instead of `python -c`: `rg` (`--counts`, `-N -I`), `fd -H --no-ignore -t f`, `fd ... | xargs wc -l | grep -v ' total$' | sort -rn`, `outline`, `slice a:1-80 b:20-90`, `awk`, `jq`, `sed`, `diff`, `stat`, `du`, `compact`.
 - Keep payloads under context budgets: pass `compact: true` for builds/tests/logs/diffs, set explicit `max_output_bytes` (e.g. `4000`–`8000`) on large reads, and narrow reads with `outline --match`, `slice file:a-b`, or `rg --counts`.
 - Read web pages in 2 steps: `fetch <url>` for the `L...` map (1-hour cache), then `--query`, `--section`, `--find`, or `--lines A-B` (< 10 ms; `--fresh` bypasses cache).
-- Run servers/watchers via `session(action="start", cmd="...", wait_for="READY"|"port:3000")`, then `read`, `write`, `kill`.
-- Subset POSIX parser: `for NAME in WORDS`, `while`, `until`, `if`/`elif`/`else`, `case` (glob patterns), simple `[[ ]]` tests, `break`/`continue` and `read` work (sequential; use `run_batch` (`cmds`) for independent parallel fan-out); not supported: `select`, shell functions, C-style `for ((...))`, `for NAME; do`, `[[ =~ ]]`, `&` after a construct, or PowerShell cmdlets like `Get-ChildItem`; built-in `ls` omits `total` header lines. If `fastsh` returns `shell parse error` or `unsupported flag`, fall back immediately to the native shell or bypass a specific built-in with `FASTSH_NO_BUILTIN=<tool>`.
+- Write normal Bash, multi-line if needed (loops, functions, `[[ ]]`, heredocs). What fastsh cannot run itself goes whole to Git Bash, PowerShell (`Get-ChildItem ...`) or cmd before anything executes, or is refused with `shell parse error`. Built-in `ls` omits `total` header lines.
+- `rg` numbers lines for you, but prints them plain into a pipe, a variable or a file, so `rg -o x | sort | uniq -c` counts correctly. Add `-n` to keep the numbers.
+- Run servers, watchers and any job that may pass 2 minutes via `session(action="start", cmd="...", wait_for="READY"|"port:3000")`, then `read`, `write`, `kill`. To wait for a job to finish: `session(action="read", id="...", wait_for="@exit", timeout_ms=170000)`. "exited <code>" means the process and every helper it started are gone.
+- If `fastsh` reports `unsupported flag` for a built-in, use the Windows program of that name with `FASTSH_NO_BUILTIN=<tool>`.
 ```
 
 ---
@@ -57,7 +59,7 @@ Print `<FASTSH_EXE>` first (`$env:LOCALAPPDATA\fastsh\fastsh.exe` — clients do
 
 | Client | MCP Config | Rule Placement |
 | --- | --- | --- |
-| **Antigravity** | `%USERPROFILE%\.gemini\config\mcp_config.json` *(primary; also updates legacy `.gemini\antigravity\mcp_config.json` when present, sets eager tool flags)* | `%USERPROFILE%\.gemini\config\rules\fastsh.md` + `%USERPROFILE%\.gemini\config\skills\fastsh\SKILL.md` |
+| **Antigravity** | `%USERPROFILE%\.gemini\config\mcp_config.json` *(primary; also updates legacy `.gemini\antigravity\mcp_config.json` when present)* | `%USERPROFILE%\.gemini\config\rules\fastsh.md` + `%USERPROFILE%\.gemini\config\skills\fastsh\SKILL.md` |
 | **Claude Code** | `%USERPROFILE%\.claude.json` (`claude mcp add fastsh -- "<FASTSH_EXE>" mcp`) | `%USERPROFILE%\.claude\rules\fastsh.md` or `CLAUDE.md` (`CLAUDE_CONFIG_DIR` moves all of these) |
 | **Claude Desktop** | `%APPDATA%\Claude\claude_desktop_config.json` | Project / Custom Instructions |
 | **Cursor** | `%USERPROFILE%\.cursor\mcp.json` or `.cursor/mcp.json` | `.cursor/rules/fastsh.mdc` or `AGENTS.md` |
@@ -68,7 +70,7 @@ Print `<FASTSH_EXE>` first (`$env:LOCALAPPDATA\fastsh\fastsh.exe` — clients do
 | **DSH** | `%USERPROFILE%\.dsh\profiles\{web,tui,headless}\cordis.patch.yml` *(Cordis YAML below)* | `%USERPROFILE%\.dsh\AGENTS.md` |
 | **Grok** | `%USERPROFILE%\.grok\config.toml` *(TOML below)* | `%USERPROFILE%\.grok\AGENTS.md` |
 | **Hermes** | `%HERMES_HOME%\config.yaml` *(default `%LOCALAPPDATA%\hermes\config.yaml`; YAML below)* | `%HERMES_HOME%\SOUL.md` |
-| **OpenCode** | `%XDG_CONFIG_HOME%\opencode\opencode.json` or `opencode.jsonc` *(default `%USERPROFILE%\.config\opencode\...`; JSON below)* | `%XDG_CONFIG_HOME%\opencode\AGENTS.md` |
+| **OpenCode** | `%XDG_CONFIG_HOME%\opencode\opencode.json` or `opencode.jsonc` *(default `%USERPROFILE%\.config\opencode\...`; JSON below; v2 guard plugin written to `opencode\plugins\fastsh-guard.js`)* | `%XDG_CONFIG_HOME%\opencode\AGENTS.md` |
 | **Muse** | `%XDG_CONFIG_HOME%\muse\settings.json` *(default `%USERPROFILE%\.config\muse\settings.json`; typed `stdio` + `schema_version: 1`)* | Project / Custom Instructions |
 | **Oh-My-Pi** | `%USERPROFILE%\.omp\agent\mcp.json` *(or `profiles\<OMP_PROFILE>\agent\mcp.json`; typed `stdio` JSON shape)* | `%USERPROFILE%\.omp\agent\AGENTS.md` |
 | **Pi** | `%PI_CODING_AGENT_DIR%\mcp.json` *(default `%USERPROFILE%\.pi\agent\mcp.json`; standard JSON shape below)* | `%PI_CODING_AGENT_DIR%\AGENTS.md` |
@@ -76,13 +78,13 @@ Print `<FASTSH_EXE>` first (`$env:LOCALAPPDATA\fastsh\fastsh.exe` — clients do
 | **MiniMax Code** | `%MINIMAX_DATA_DIR%\mcp.json` *(else `%MAVIS_DATA_DIR%`, else `%USERPROFILE%\.minimax-<MINIMAX_PROFILE>` for a named profile, default `%USERPROFILE%\.minimax\mcp.json`; standard JSON shape below)* | `<data dir>\AGENTS.md` |
 | **Kimi Code** | `%KIMI_CODE_HOME%\mcp.json` *(default `%USERPROFILE%\.kimi-code\mcp.json`; standard JSON shape below)* | `%KIMI_CODE_HOME%\AGENTS.md` |
 | **Copilot CLI** | `%COPILOT_HOME%\mcp-config.json` *(default `%USERPROFILE%\.copilot\mcp-config.json`; Copilot local JSON below)* | `%COPILOT_HOME%\copilot-instructions.md` |
-| **CodeBuddy** *(incl. WorkBuddy Code; standalone WorkBuddy is a separate row below)* | `%CODEBUDDY_CONFIG_DIR%\.mcp.json` *(default `%USERPROFILE%\.codebuddy\.mcp.json`; an existing deprecated `mcp.json` is updated in place when `.mcp.json` is absent, so it is never shadowed; standard JSON shape below)* | `%CODEBUDDY_CONFIG_DIR%\CODEBUDDY.md` |
+| **CodeBuddy** *(incl. WorkBuddy Code)* | `%CODEBUDDY_CONFIG_DIR%\.mcp.json` *(default `%USERPROFILE%\.codebuddy\.mcp.json`; an existing deprecated `mcp.json` is updated in place when `.mcp.json` is absent, so it is never shadowed; standard JSON shape below)* | `%CODEBUDDY_CONFIG_DIR%\CODEBUDDY.md` |
 | **Qoder CLI** | `%QODER_CONFIG_DIR%\settings.json` *(default `%USERPROFILE%\.qoder\settings.json`; standard JSON shape below)* | `%QODER_CONFIG_DIR%\AGENTS.md` |
 | **Strata** | `%STRATA_HOME%\data\agent\home\profiles\web\cordis.patch.yml` *(default `%USERPROFILE%\.strata\...`; embedded DSH `web` profile, Cordis YAML below)* | `%STRATA_HOME%\data\agent\home\AGENTS.md` |
 | **AtomCode** | `%ATOMCODE_HOME%\mcp.json` *(default `%USERPROFILE%\.atomcode\mcp.json`; standard JSON shape below; map-based `PreToolUse` hook written to `hooks.json`)* | `%ATOMCODE_HOME%\ATOMCODE.md` |
-| **Crush** | `%XDG_CONFIG_HOME%\crush\crush.json` *(default `%USERPROFILE%\.config\crush\crush.json`; `mcp` map, JSON below; see the Crush note)* | `%XDG_CONFIG_HOME%\crush\CRUSH.md` |
-| **Trae CN** | `%APPDATA%\Trae CN\User\mcp.json` *(standard JSON shape below; path reported in [#131](https://github.com/QwinkleTee/fastsh/issues/131))* | Project / Custom Instructions |
-| **WorkBuddy** *(standalone, not WorkBuddy Code)* | `%USERPROFILE%\.workbuddy\mcp.json` *(user-level file per the [official MCP guide](https://www.codebuddy.cn/docs/workbuddy/From-Beginner-to-Expert-Guide/Function-Description/MCP-Guide); standard JSON shape below)* | Project / Custom Instructions |
+| **Crush** | `%CRUSH_GLOBAL_CONFIG%\crushrc` *(default `%XDG_CONFIG_HOME%\crush\crushrc`, else `%USERPROFILE%\.config\crush\crushrc`; Bash below)* | `CRUSH.md` in the same directory |
+| **Trae CN** | `%APPDATA%\Trae CN\User\mcp.json` *(standard JSON shape below)* | Project / Custom Instructions |
+| **WorkBuddy** *(standalone app)* | `%USERPROFILE%\.workbuddy\mcp.json` *(standard JSON shape below)* | Project / Custom Instructions |
 
 Standard JSON clients (`Antigravity`, `Claude Code`, `Claude Desktop`, `Cursor`, `Devin`, `Windsurf`, `Pi`, `MiniMax Code`, `Kimi Code`, `CodeBuddy`, `Qoder CLI`, `AtomCode`, `Trae CN`, `WorkBuddy`; add `"--root", "C:\\my\\repo"` to `args` to fence built-ins):
 
@@ -94,21 +96,21 @@ Standard JSON clients (`Antigravity`, `Claude Code`, `Claude Desktop`, `Cursor`,
 }
 ```
 
+**Antigravity.** fastsh 1.5.0 and 1.6.0 added `"tools": { "run": { "eager": true }, ... }` to this entry. Antigravity App 2.42.0 then hides every fastsh tool. Run `fastsh install` again to remove those flags; other settings in `tools` are kept.
+
+**When the hook blocks a shell command** (Antigravity, Claude Code, ZCode, OpenCode, AtomCode with `--with-rules`):
+
+- The message names the fastsh call that does the same work, including the working directory.
+- Adding `# allow-shell` to a command always lets it through.
+- The hook blocks nothing while fastsh is out of reach: missing, disabled, its program deleted, the config unreadable, `run` turned off by `disabledTools` / `enabledTools`, any `tools` block in the Antigravity entry, or fastsh switched off or denied in the Claude Code project or settings.
+
+**Files fastsh edits.** Order, comments and formatting outside fastsh's own part stay as they are, and the first change saves `<file>.fastsh.bak`. A reinstall keeps your fastsh arguments, such as `--root`. If a YAML or TOML entry writes them in a way fastsh cannot read completely (anchors, folded text, nested lists), it leaves the file alone and says which line. A file that is not valid JSON is left alone, and `--dry-run` reports the same error with the line to fix.
+
+**Upgrading while agents are running.** `fastsh install` moves the old program aside, so open sessions keep using it until you reload them. If the swap fails, the old program is put back.
+
 **AtomCode on Windows.** Run `fastsh install --only atomcode --with-rules` again to upgrade an older hook. The installer uses Windows PowerShell for executable paths with spaces or special characters. To verify enforcement, run `atomcode hooks test PreToolUse` and check the hook's status and JSON output. AtomCode 5.2.10 can exit successfully even when the hook fails to start.
 
 The installer preserves a user-defined `hooks.fastsh-enforce` and reports the conflict. If `mcpServers.fastsh.disabled` is `true`, installation skips the AtomCode configuration, rules and hooks. An existing fastsh hook lets bash through while MCP is disabled.
-
-Crush (`%XDG_CONFIG_HOME%\crush\crush.json`; schema: <https://github.com/charmbracelet/crush/blob/main/schema.json>):
-
-```json
-{
-  "mcp": {
-    "fastsh": { "type": "stdio", "command": "<FASTSH_EXE>", "args": ["mcp"] }
-  }
-}
-```
-
-**Crush note.** Crush now prefers the Bash-based `crushrc`; `crush.json` is deprecated but still read and merged with it (a folder holding both logs a warning). The installer writes only `crush.json`, honors `XDG_CONFIG_HOME`, and does not honor `CRUSH_GLOBAL_CONFIG`. An entry with `"disabled": true` is treated as not configured and skips rules. **Trae (international)** is not supported yet: its global path (`%APPDATA%\Trae\User\mcp.json`) is only confirmed by third-party sources. **WorkBuddy** rules are not written because no rules file is documented.
 
 Oh-My-Pi (`%USERPROFILE%\.omp\agent\mcp.json`):
 
@@ -208,6 +210,14 @@ DSH (`~/.dsh/profiles/web/cordis.patch.yml`) & Strata (`%STRATA_HOME%\data\agent
           - 'mcp'
 ```
 
+Crush (`%USERPROFILE%\.config\crush\crushrc`; keep the single quotes, because Crush runs this file as Bash):
+
+```bash
+mcp add fastsh --command '<FASTSH_EXE>' --args 'mcp'
+```
+
+`fastsh install` writes that line between `# fastsh:start` and `# fastsh:end` and changes nothing else in the file. Options of your own go below the block, for example `mcp add fastsh --timeout 60`. Crush joins the arguments of repeated entries, so the installer stops with a message if fastsh is already in `crush.json` or in a `crushrc` line outside the block.
+
 ---
 
 ## 4. Environment Overrides
@@ -241,6 +251,7 @@ DSH (`~/.dsh/profiles/web/cordis.patch.yml`) & Strata (`%STRATA_HOME%\data\agent
 | `QODER_CONFIG_DIR` | Override Qoder CLI config directory (supports `~`; default `%USERPROFILE%\.qoder`) | `~/.qoder` |
 | `STRATA_HOME` | Override Strata data root for embedded DSH config & `AGENTS.md` (supports `~`; default `%USERPROFILE%\.strata`) | `~/.strata` |
 | `ATOMCODE_HOME` | Override AtomCode config, `ATOMCODE.md`, and `hooks.json` directory (supports `~`; default `%USERPROFILE%\.atomcode`) | `~/.atomcode` |
+| `CRUSH_GLOBAL_CONFIG` | Override the Crush directory holding `crushrc` and `CRUSH.md` (used verbatim, like Crush; default `%USERPROFILE%\.config\crush`) | `D:\crush-config` |
 | `BRAVE_API_KEY` / `TAVILY_API_KEY` / `EXA_API_KEY` / `SEARXNG_URL` / `KEENABLE_API_KEY` | Enable `websearch` (first configured wins, in that order; Keenable is last) | `your-api-key` |
 | `KEENABLE_KEYLESS` | Explicit opt-in (`1`/`true`) for Keenable's keyless `/v1/search/public` when no key above is set (never a fallback; default Keenable data policy logs queries/results: <https://docs.keenable.ai/data-privacy>) | `1` |
 
@@ -256,3 +267,11 @@ DSH (`~/.dsh/profiles/web/cordis.patch.yml`) & Strata (`%STRATA_HOME%\data\agent
    - **Cross-origin redirects & `websearch --fetch`:** Enforce `Strict` mode, blocking loopback (`127.0.0.1`, `localhost`, `[::1]`) as well as all private/IMDS/reserved ranges above.
 3. **Built-in opt-outs (`FASTSH_NO_BUILTIN`):**
    - Set `FASTSH_NO_BUILTIN=awk,jq` (comma-separated) or `FASTSH_NO_BUILTIN=1` / `*` to bypass built-in interception and run external `PATH` executables directly when a command requires full GNU/external behavior.
+4. **Known differences from Git Bash:**
+   - `du` adds up file contents, not the disk blocks they take.
+   - `rg` replaces invalid bytes in its output with `U+FFFD`, and `$` matches before `\r\n`.
+   - `sed -i` keeps the `\r\n` line endings of a file.
+   - `grep -m N -A M` prints `M` lines after the last match even if they match too, as GNU grep does since 3.5. Git for Windows ships 3.0, which stops before them.
+   - Shell variables hold text: bytes that are not UTF-8 are replaced, with a warning.
+   - `printf` starts with text such as `---` where Bash asks for `--` first. `%a`, `%n` and `%(...)T` need the real Bash.
+   - A file that another program rewrites in place at the same size, and still holds open, can be read from the cache until that program flushes or closes it. Appended logs are always read fresh.

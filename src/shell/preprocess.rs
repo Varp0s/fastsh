@@ -10,9 +10,9 @@ use crate::args::{FlagSpec, ParseOptions, PosixArgParser};
 
 use super::exec::{is_builtin_name, is_control_flow_builtin};
 use super::fence::{
-    canonicalize_clean, check_path_within_root_access, is_null_device,
+    canonicalize_clean, check_path_within_root_access, is_null_device, is_std_stream_device,
     normalize_lexical_components, normalize_windows_path, raw_win32_trailing_dot_or_space_segment,
-    resolve_arg_path, validate_safe_write_path_components, PathAccess,
+    resolve_arg_path, resolve_spill_operand, validate_safe_write_path_components, PathAccess,
 };
 use super::fs_ops::{parse_slice_line_count, SliceCount};
 
@@ -84,6 +84,8 @@ struct LexState {
     role: CmdRole,
     expect_redirect_target: bool,
     preserves_dev_null_operand: bool,
+    /// The command is a program, not a built-in: it cannot read `/c/...` paths itself.
+    external: bool,
 }
 
 impl Default for LexState {
@@ -92,8 +94,76 @@ impl Default for LexState {
             role: CmdRole::ExpectCmd { env_wrapper: false },
             expect_redirect_target: false,
             preserves_dev_null_operand: false,
+            external: false,
         }
     }
+}
+
+/// Tells, word by word, which words of one simple command are data for a `sed` script, a search
+/// pattern or an `awk` program, whose backslashes must not be read as path separators.
+#[derive(Default)]
+pub(super) struct WordRoles(LexState);
+
+impl WordRoles {
+    /// Moves past `raw_word`. Returns whether that word may name a path.
+    pub(super) fn advance(&mut self, raw_word: &str) -> bool {
+        let policy = path_rewrite_policy(&self.0, Some(raw_word));
+        advance_lex_state(&mut self.0, raw_word);
+        !policy.suppress_win()
+    }
+}
+
+/// Spells an argument the way a Windows program can read it: `/c/dir` as `C:/dir` (also after
+/// `--option=`) and `/dev/null` as `NUL`. Git Bash does the same for native programs.
+pub(crate) fn to_native_program_arg(arg: &str) -> Cow<'_, str> {
+    let start = match arg.find('=') {
+        Some(eq) if arg.starts_with('-') || is_valid_var_assign_prefix(&arg[..=eq]) => eq + 1,
+        _ => 0,
+    };
+    let (head, value) = arg.split_at(start);
+    if value == "/dev/null" {
+        return Cow::Owned(format!("{head}NUL"));
+    }
+    match value.as_bytes() {
+        [b'/', drive, b'/', ..] if drive.is_ascii_alphabetic() && msys_drive_exists(*drive) => {
+            let drive = drive.to_ascii_uppercase() as char;
+            Cow::Owned(format!("{head}{drive}:/{}", &value[3..]))
+        }
+        _ => Cow::Borrowed(arg),
+    }
+}
+
+/// The value that a program gets for the variable `name`. Scripts join folders with `:`, which
+/// Windows programs read as `;`, so `PATH=$PWD/bin:$PATH` becomes a list that they can use.
+pub(crate) fn to_native_env_value<'a>(name: &str, value: &'a str) -> Cow<'a, str> {
+    let lists = ["PATH", "PYTHONPATH", "NODE_PATH", "CLASSPATH", "GOPATH", "RUBYLIB", "PKG_CONFIG_PATH"];
+    // `C:bin` is a folder on drive C, not the two folders `C` and `bin`, and so is `C:` before a `;`.
+    let is_on_drive = |part: &str| match part.as_bytes() {
+        [d, b':', next @ ..] if d.is_ascii_alphabetic() => {
+            next.first().map_or(value.contains(';'), |next| !matches!(next, b'/' | b'\\'))
+        }
+        _ => false,
+    };
+    if !value.contains([':', '/'])
+        || value.split(';').any(is_on_drive)
+        || !lists.iter().any(|list| name.eq_ignore_ascii_case(list))
+    {
+        return Cow::Borrowed(value);
+    }
+    let mut folders = Vec::new();
+    for mut part in value.split(';') {
+        loop {
+            let has_drive = matches!(part.as_bytes(), [d, b':', b'/' | b'\\', ..] if d.is_ascii_alphabetic());
+            let from = if has_drive { 2 } else { 0 };
+            let end = part[from..].find(':').map(|i| from + i);
+            folders.push(to_native_program_arg(&part[..end.unwrap_or(part.len())]));
+            match end {
+                Some(end) => part = &part[end + 1..],
+                None => break,
+            }
+        }
+    }
+    Cow::Owned(folders.join(";"))
 }
 
 fn is_shell_op_byte(b: u8) -> bool {
@@ -171,7 +241,7 @@ fn unquote_simple_word(token: &str) -> Cow<'_, str> {
 }
 
 fn is_grep_value_short_flag(is_rg: bool, ch: char) -> bool {
-    matches!(ch, 'g' | 't' | 'T' | 'A' | 'B' | 'C' | 'm' | 'd') || (is_rg && ch == 'E')
+    matches!(ch, 'g' | 't' | 'T' | 'A' | 'B' | 'C' | 'm' | 'd') || (is_rg && matches!(ch, 'E' | 'M'))
 }
 
 fn path_rewrite_policy(state: &LexState, word_preview: Option<&str>) -> PathRewritePolicy {
@@ -328,6 +398,7 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
                 *env_wrapper = true;
                 return;
             }
+            state.external = !super::exec::is_builtin_name(&base);
             state.preserves_dev_null_operand = matches!(
                 base.as_str(),
                 "cat"
@@ -345,6 +416,8 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
                     | "jq"
                     | "stat"
                     | "nl"
+                    | "tac"
+                    | "base64"
                     | "fold"
                     | "compact"
                     | "outline"
@@ -380,7 +453,7 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
                     next_arg: GrepNextArg::None,
                     end_of_opts: false,
                 },
-                "echo" | "printf" | "jq" => CmdRole::LiteralArgs,
+                "echo" | "printf" | "jq" | "basename" | "dirname" => CmdRole::LiteralArgs,
                 _ => CmdRole::Other,
             };
         }
@@ -534,8 +607,21 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
                     *need_pat = false;
                 } else if matches!(
                     word,
-                    "--glob" | "--type" | "--type-not" | "--encoding" | "--enc" | "--after-context"
-                        | "--before-context" | "--context" | "--max-count" | "--max-depth"
+                    "--glob"
+                        | "--type"
+                        | "--type-not"
+                        | "--type-add"
+                        | "--encoding"
+                        | "--enc"
+                        | "--after-context"
+                        | "--before-context"
+                        | "--context"
+                        | "--max-count"
+                        | "--max-depth"
+                        | "--max-columns"
+                        | "--include"
+                        | "--exclude"
+                        | "--exclude-dir"
                 ) {
                     *next_arg = GrepNextArg::OtherArg;
                 }
@@ -609,44 +695,20 @@ fn scan_word_preview(cmd: &str, start: usize) -> &str {
     &cmd[start..i]
 }
 
-fn rewrite_windows_path_segment(cmd: &str, start: usize, in_dq: bool, out: &mut String) -> usize {
-    let bytes = cmd.as_bytes();
+fn rewrite_windows_path_segment(cmd: &str, start: usize, out: &mut String) -> usize {
     let mut i = start;
-    while i < bytes.len() {
-        let next = cmd[i..].chars().next().unwrap();
-        if in_dq {
-            if next == '\\' {
-                if bytes.get(i + 1) == Some(&b'\\') {
-                    out.push('/');
-                    i += 2;
-                    continue;
-                }
-                if bytes.get(i + 1) == Some(&b'"') {
-                    break;
-                }
-                out.push('/');
-                i += 1;
-                continue;
-            }
-            if matches!(next, '"' | '\n' | '\r') {
-                break;
-            }
-            out.push(next);
-            i += next.len_utf8();
-        } else {
-            if matches!(
-                next,
-                ' ' | '\t' | '\n' | '\r' | '|' | '&' | ';' | '>' | '<' | ')' | '(' | '"' | '\''
-            ) {
-                break;
-            }
-            if next == '\\' {
-                out.push('/');
-            } else {
-                out.push(next);
-            }
-            i += next.len_utf8();
+    while let Some(next) = cmd[i..].chars().next() {
+        if is_shell_op_byte(cmd.as_bytes()[i]) || matches!(next, '"' | '\'') {
+            break;
         }
+        // `Windows\ 11` holds an escaped space, not a separator.
+        if next == '\\' && matches!(cmd.as_bytes().get(i + 1), Some(b' ' | b'(' | b')' | b'&')) {
+            out.push_str(&cmd[i..i + 2]);
+            i += 2;
+            continue;
+        }
+        out.push(if next == '\\' { '/' } else { next });
+        i += next.len_utf8();
     }
     i
 }
@@ -850,31 +912,12 @@ fn preprocess_command_full(cmd: &str) -> String {
                         continue;
                     }
                 }
-                let at_dq_boundary = bytes[i - 1] == b'"'
-                    || matches!(bytes[i - 1], b' ' | b'\t' | b'=' | b',' | b';');
-
-                if !path_policy.suppress_win() && at_dq_boundary && match_unc_start(bytes, i, true) {
-                    out.push_str("//");
-                    i = rewrite_windows_path_segment(cmd, i + 2, true, &mut out);
-                    continue;
-                }
-
-                if !path_policy.suppress_win()
-                    && at_dq_boundary
-                    && bytes[i].is_ascii_alphabetic()
-                    && i + 2 < bytes.len()
-                    && bytes[i + 1] == b':'
-                    && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/')
+                // Backslashes inside double quotes are data: built-ins resolve `"C:\dir\f"` and
+                // `"sub\f"` themselves, and programs take them as they are.
+                if matches!(bytes[i - 1], b'"' | b'=')
+                    && !path_policy.suppress_msys()
+                    && (state.external || state.expect_redirect_target)
                 {
-                    let drive = (bytes[i] as char).to_ascii_uppercase();
-                    out.push(drive);
-                    out.push(':');
-                    out.push('/');
-                    i = rewrite_windows_path_segment(cmd, i + 3, true, &mut out);
-                    continue;
-                }
-
-                if matches!(bytes[i - 1], b'"' | b'=') && !path_policy.suppress_msys() {
                     if bytes[i..].starts_with(b"/dev/null") {
                         let after = bytes.get(i + 9).copied();
                         if matches!(after, None | Some(b'"' | b' ' | b'\t' | b'\n' | b'\r')) {
@@ -915,13 +958,15 @@ fn preprocess_command_full(cmd: &str) -> String {
                     // POSIX `\\` is one literal backslash, but `deno_task_shell` 0.33 never treats
                     // `\\` as an escape inside double quotes: a lone `\` stays literal unless the
                     // next char is in its escape set. Emit a single `\` when the following char
-                    // cannot pair with it; keep `\\` before deno escape chars, line breaks and
-                    // the closing quote, where a single `\` would change the parse.
-                    let keep_pair = matches!(
-                        bytes.get(i + 2).copied(),
-                        None | Some(b'(' | b')' | b'~' | b'\'' | b'$' | b'`' | b'"' | b'\n' | b'\r')
-                    );
-                    out.push_str(if keep_pair { "\\\\" } else { "\\" });
+                    // cannot pair with it, and keep `\\` before `(`, `)`, `~`, `'` (deno strips the
+                    // second one). Before `$`, a backtick, a line break or the closing quote
+                    // neither spelling parses as one literal backslash, so leave the double
+                    // quotes for a single-quoted `\`: `"a\\"` -> `"a"'\'""`.
+                    out.push_str(match bytes.get(i + 2).copied() {
+                        Some(b'(' | b')' | b'~' | b'\'') => "\\\\",
+                        None | Some(b'$' | b'`' | b'"' | b'\n' | b'\r') => "\"'\\'\"",
+                        Some(_) => "\\",
+                    });
                     i += 2;
                     continue;
                 }
@@ -959,7 +1004,7 @@ fn preprocess_command_full(cmd: &str) -> String {
 
         if !path_policy.suppress_win() && at_boundary && match_unc_start(bytes, i, false) {
             out.push_str("//");
-            i = rewrite_windows_path_segment(cmd, i + 2, false, &mut out);
+            i = rewrite_windows_path_segment(cmd, i + 2, &mut out);
             continue;
         }
 
@@ -1008,7 +1053,7 @@ fn preprocess_command_full(cmd: &str) -> String {
             out.push(drive);
             out.push(':');
             out.push('/');
-            i = rewrite_windows_path_segment(cmd, i + 3, false, &mut out);
+            i = rewrite_windows_path_segment(cmd, i + 3, &mut out);
             continue;
         }
 
@@ -1108,26 +1153,21 @@ impl ShellScanFrame {
     }
 }
 
-/// User-facing error for heredoc input: `deno_task_shell` 0.33 has no heredoc support and
-/// would otherwise report the opaque `Expected redirect path`.
-pub(super) const HEREDOC_UNSUPPORTED_MSG: &str =
-    "shell parse error: this heredoc form is not supported; use `printf '...' | cmd` instead";
-
 /// A parsed `<<WORD` / `<<-WORD` heredoc redirect operator.
-pub(super) struct HeredocRedirect {
+struct HeredocRedirect {
     /// Unquoted delimiter bytes (empty when no delimiter word follows `<<`).
-    pub(super) delim: Vec<u8>,
+    delim: Vec<u8>,
     /// `<<-` strips leading tabs from body lines and the terminator line.
-    pub(super) strip_tabs: bool,
+    strip_tabs: bool,
     /// Any quoting in the delimiter disables expansions inside the body.
-    pub(super) quoted: bool,
+    quoted: bool,
     /// Byte index just past the delimiter word.
-    pub(super) end: usize,
+    end: usize,
 }
 
 /// Parses a heredoc redirect starting at `bytes[lt..]` (`<<`, `<<-`, optionally quoted
 /// delimiter). Callers must exclude `<<<` herestrings before calling.
-pub(super) fn parse_heredoc_redirect(bytes: &[u8], lt: usize) -> HeredocRedirect {
+fn parse_heredoc_redirect(bytes: &[u8], lt: usize) -> HeredocRedirect {
     let mut j = lt + 2;
     let strip_tabs = if bytes.get(j) == Some(&b'-') {
         j += 1;
@@ -1195,7 +1235,7 @@ pub(super) fn parse_heredoc_redirect(bytes: &[u8], lt: usize) -> HeredocRedirect
 /// Scans heredoc body lines starting at `start` (just past the redirect line's newline).
 /// Returns `(body_end, resume)`: `body_end` is where the terminator line begins (or the
 /// input end when unterminated) and `resume` is just past the terminator line.
-pub(super) fn scan_heredoc_body(bytes: &[u8], start: usize, delim: &[u8], strip_tabs: bool) -> (usize, usize) {
+fn scan_heredoc_body(bytes: &[u8], start: usize, delim: &[u8], strip_tabs: bool) -> (usize, usize) {
     let mut i = start;
     let mut body_end = start;
     while i < bytes.len() {
@@ -1226,7 +1266,9 @@ pub(super) fn scan_heredoc_body(bytes: &[u8], start: usize, delim: &[u8], strip_
 
 /// Lexer-aware scan for a real heredoc redirect (`<<D`, `<<'D'`, `<<-"D"`, …) outside single
 /// quotes, double quotes, comments, `${...}`, and `$((...))` arithmetic. `<<<` herestrings and
-/// `<<` in arithmetic (`$((1 << 2))`) or quotes do not count.
+/// `<<` in arithmetic (`$((1 << 2))`) or quotes do not count. Test oracle for
+/// [`extract_heredocs`], which replaced the old "heredocs are not supported" error.
+#[cfg(test)]
 pub(super) fn contains_heredoc_redirect(cmd: &str) -> bool {
     let bytes = cmd.as_bytes();
     if memchr::memmem::find(bytes, b"<<").is_none() {
@@ -1424,6 +1466,17 @@ pub(super) enum MultiRedirOp {
     Input,
     Output { fd: u8, append: bool },
     Dup { from: u8, to: u8 },
+    /// `<<EOF` body (leading tabs already stripped for `<<-`); `expand` is `false`
+    /// when any part of the delimiter was quoted.
+    Heredoc {
+        body: String,
+        expand: bool,
+    },
+    /// `<<<word`: the raw shell word, expanded at run time without word
+    /// splitting or globbing; a trailing newline is appended.
+    Herestring {
+        word: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -1439,6 +1492,8 @@ struct RawMultiRedir {
     op: MultiRedirOp,
     raw_target: Option<String>,
     unsupported: Option<String>,
+    /// `RewriteTable` index of a heredoc/herestring payload (`<<__fastsh_here_N`).
+    here_idx: Option<usize>,
 }
 
 fn mr_next_len(s: &str, i: usize) -> usize {
@@ -1705,6 +1760,7 @@ fn mr_unsupported(start: usize, end: usize, seg: &str) -> RawMultiRedir {
             "shell parse error: unsupported redirection `{}` with multiple redirects; supported forms are >file, >>file, <file, 2>file, 2>>file, >file 2>&1, 1>&2, &>file and &>>file",
             &seg[start..end]
         )),
+        here_idx: None,
     }
 }
 
@@ -1762,6 +1818,7 @@ fn mr_parse_redirect(
                             },
                             raw_target: None,
                             unsupported: None,
+                            here_idx: None,
                         },
                         _ => mr_unsupported(span_start, e, seg),
                     },
@@ -1798,6 +1855,7 @@ fn mr_parse_redirect(
                 op: MultiRedirOp::Output { fd: 1, append },
                 raw_target: Some(target.to_string()),
                 unsupported: None,
+                here_idx: None,
             },
             Some(2) => RawMultiRedir {
                 start: span_start,
@@ -1810,6 +1868,7 @@ fn mr_parse_redirect(
                 op: MultiRedirOp::Output { fd: 2, append },
                 raw_target: Some(target.to_string()),
                 unsupported: None,
+                here_idx: None,
             },
             Some(_) => mr_unsupported(span_start, tend, seg),
         }
@@ -1822,6 +1881,7 @@ fn mr_parse_redirect(
                 op: MultiRedirOp::Input,
                 raw_target: Some(target.to_string()),
                 unsupported: None,
+                here_idx: None,
             },
             Some(_) => mr_unsupported(span_start, tend, seg),
         }
@@ -1903,10 +1963,46 @@ fn mr_scan_segment(seg: &str) -> Option<MrSegScan> {
                 op: MultiRedirOp::Output { fd: 12, append },
                 raw_target: Some(target.to_string()),
                 unsupported: None,
+                here_idx: None,
             });
             token_start = None;
             token_digits = false;
             i = tend;
+            continue;
+        }
+        if seg[i..].starts_with(HERE_MARKER) {
+            let num_start = i + HERE_MARKER.len();
+            let mut e = num_start;
+            while e < bytes.len() && bytes[e].is_ascii_digit() {
+                e += 1;
+            }
+            let fd = if token_start.is_some() && token_digits {
+                token_start.and_then(|ts| seg[ts..i].parse::<u32>().ok())
+            } else {
+                None
+            };
+            let span_start = if fd.is_some() {
+                token_start.unwrap_or(i)
+            } else {
+                i
+            };
+            let idx = seg[num_start..e].parse::<usize>().ok();
+            if idx.is_none() || fd.is_some_and(|f| f != 0) {
+                redirs.push(mr_unsupported(span_start, e, seg));
+            } else {
+                redirs.push(RawMultiRedir {
+                    start: span_start,
+                    end: e,
+                    canonical: seg[i..e].to_string(),
+                    op: MultiRedirOp::Input,
+                    raw_target: None,
+                    unsupported: None,
+                    here_idx: idx,
+                });
+            }
+            token_start = None;
+            token_digits = false;
+            i = e;
             continue;
         }
         if b == b'>' || b == b'<' {
@@ -1999,9 +2095,22 @@ fn parse_redirect_target_word(raw_target: &str) -> Result<parser::Word, String> 
 
 fn mr_process_segment(seg: &str, table: &RewriteTable) -> Result<String, String> {
     let Some(scan) = mr_scan_segment(seg) else {
+        if seg.contains(HERE_MARKER) {
+            return Err(
+                "shell parse error: unsupported redirect combined with a heredoc/herestring"
+                    .to_string(),
+            );
+        }
         return Ok(seg.to_string());
     };
-    if scan.redirs.len() <= 1 || scan.redirs.len() > MAX_MULTI_REDIRECTS {
+    let has_here = scan.redirs.iter().any(|r| r.here_idx.is_some());
+    if has_here && scan.redirs.len() > MAX_MULTI_REDIRECTS {
+        return Err(format!(
+            "shell parse error: more than {MAX_MULTI_REDIRECTS} redirects on one command"
+        ));
+    }
+    // Heredocs/herestrings always need the rewrite: deno has no grammar for them.
+    if !has_here && (scan.redirs.len() <= 1 || scan.redirs.len() > MAX_MULTI_REDIRECTS) {
         return Ok(seg.to_string());
     }
     if let Some(err) = scan.redirs.iter().find_map(|r| r.unsupported.clone()) {
@@ -2026,12 +2135,24 @@ fn mr_process_segment(seg: &str, table: &RewriteTable) -> Result<String, String>
     }
     body.push_str(&code_part[last..]);
     if body.trim().is_empty() {
+        if has_here {
+            return Err(
+                "shell parse error: a heredoc/herestring needs a command to read it".to_string(),
+            );
+        }
         return Ok(seg.to_string());
     }
 
     let (prefix_end, head_kind) = mr_prefix_walk(&body);
     match head_kind {
+        MrHeadKind::None if has_here => Err(
+            "shell parse error: a heredoc/herestring needs a command to read it".to_string(),
+        ),
         MrHeadKind::None => Ok(seg.to_string()),
+        MrHeadKind::Subshell if has_here => Err(
+            "shell parse error: heredocs/herestrings on a `( ... )` group are not supported; put the redirect on a command inside the group"
+                .to_string(),
+        ),
         MrHeadKind::Subshell => {
             let mut wrapped = body.trim().to_string();
             for r in scan.redirs.iter().rev() {
@@ -2051,6 +2172,13 @@ fn mr_process_segment(seg: &str, table: &RewriteTable) -> Result<String, String>
         MrHeadKind::Command => {
             let mut specs = Vec::with_capacity(scan.redirs.len());
             for r in &scan.redirs {
+                if let Some(idx) = r.here_idx {
+                    let Some(RewriteEntry::Here(op)) = table.get(idx) else {
+                        return Err("shell parse error: internal heredoc entry missing".to_string());
+                    };
+                    specs.push(MultiRedirSpec { op, target: None });
+                    continue;
+                }
                 let target = match &r.raw_target {
                     Some(raw) => Some(parse_redirect_target_word(raw)?),
                     None => None,
@@ -2097,6 +2225,403 @@ fn mr_flush_segment(out: &mut String, seg: &mut String, table: &RewriteTable) ->
     Ok(())
 }
 
+// ============================================================================
+// Heredoc / herestring extraction (#172)
+// ============================================================================
+//
+// `deno_task_shell` 0.33 has no heredoc grammar. Before any other pass runs,
+// `extract_heredocs` walks the raw command with a small lexer (quotes, `$(...)`,
+// backticks, `${...}`, `$((...))`, comments), lifts every `<<WORD` body and
+// every `<<<word` herestring into the `RewriteTable` as a
+// `MultiRedirOp::Heredoc` / `MultiRedirOp::Herestring`, and leaves a
+// `<<__fastsh_here_<idx>` marker in place of the operator. The multi-redirect
+// pass then turns every command carrying a marker (even a single redirect)
+// into `__fastsh_multiredir <idx> cmd ...` with `target: None` specs, so the
+// `--root` redirect fence has no path to check and the payload is fed to the
+// command's stdin at run time.
+
+/// Marker prefix the extraction leaves where a heredoc/herestring operator was.
+pub(super) const HERE_MARKER: &str = "<<__fastsh_here_";
+const HERE_MARKER_RESERVED: &str = "__fastsh_here_";
+
+#[derive(Clone, Copy)]
+enum HdFrame {
+    /// Top-level command text.
+    Top,
+    /// Inside `$( ... )`; `parens` counts unbalanced `(` opened inside it.
+    Subst { parens: usize },
+    /// Inside a backtick command substitution.
+    Backtick,
+    /// Inside a double-quoted string.
+    Dq,
+}
+
+struct PendingHeredoc {
+    delim: Vec<u8>,
+    strip_tabs: bool,
+    quoted: bool,
+    table_idx: usize,
+}
+
+fn hd_char_len(s: &str, i: usize) -> usize {
+    s[i..].chars().next().map_or(1, char::len_utf8)
+}
+
+/// Reads heredoc body lines from `start` until the delimiter line. `<<-` strips
+/// leading tabs from body lines AND the delimiter line; a trailing `\r` before
+/// `\n` never prevents the delimiter from matching (CRLF command text). Returns
+/// the body and the index just past the delimiter line, or `None` when the
+/// delimiter line never appears.
+fn read_heredoc_body(
+    cmd: &str,
+    start: usize,
+    delim: &[u8],
+    strip_tabs: bool,
+) -> Option<(String, usize)> {
+    let bytes = cmd.as_bytes();
+    let mut body = String::new();
+    let mut i = start;
+    while i < bytes.len() {
+        let nl = memchr::memchr(b'\n', &bytes[i..]).map(|off| i + off);
+        let line_end = nl.unwrap_or(bytes.len());
+        let next = nl.map_or(bytes.len(), |n| n + 1);
+        let mut content_start = i;
+        if strip_tabs {
+            while content_start < line_end && bytes[content_start] == b'\t' {
+                content_start += 1;
+            }
+        }
+        let mut cmp_end = line_end;
+        if cmp_end > content_start && bytes[cmp_end - 1] == b'\r' {
+            cmp_end -= 1;
+        }
+        if &bytes[content_start..cmp_end] == delim {
+            return Some((body, next));
+        }
+        body.push_str(&cmd[content_start..next]);
+        i = next;
+    }
+    None
+}
+
+fn is_comment_start(bytes: &[u8], i: usize) -> bool {
+    i == 0
+        || matches!(
+            bytes[i - 1],
+            b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' | b'(' | b')'
+        )
+}
+
+/// Lifts heredoc bodies and herestrings out of `cmd` (see the section comment).
+/// Borrows `cmd` unchanged when it holds no `<<` operator outside quotes,
+/// comments, and arithmetic.
+pub(super) fn extract_heredocs<'a>(
+    cmd: &'a str,
+    table: &RewriteTable,
+) -> Result<Cow<'a, str>, String> {
+    let bytes = cmd.as_bytes();
+    if memchr::memmem::find(bytes, b"<<").is_none() {
+        return Ok(Cow::Borrowed(cmd));
+    }
+    if cmd.contains(HERE_MARKER_RESERVED) {
+        return Err(format!(
+            "shell parse error: `{HERE_MARKER_RESERVED}` is reserved for fastsh internals"
+        ));
+    }
+    let mut out = String::new();
+    let mut copied = 0usize;
+    let mut pending: Vec<PendingHeredoc> = Vec::new();
+    let mut frames = vec![HdFrame::Top];
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let top = *frames.last().unwrap_or(&HdFrame::Top);
+        if let HdFrame::Dq = top {
+            if b == b'"' {
+                frames.pop();
+                i += 1;
+            } else if b == b'\\' && i + 1 < bytes.len() {
+                i += 1 + hd_char_len(cmd, i + 1);
+            } else if b == b'`' {
+                frames.push(HdFrame::Backtick);
+                i += 1;
+            } else if bytes[i..].starts_with(b"$((") {
+                i = find_arith_close(cmd, i).unwrap_or(i + 3);
+            } else if bytes[i..].starts_with(b"${") {
+                i = find_param_close(cmd, i, true).unwrap_or(i + 2);
+            } else if bytes[i..].starts_with(b"$(") {
+                frames.push(HdFrame::Subst { parens: 0 });
+                i += 2;
+            } else {
+                i += hd_char_len(cmd, i);
+            }
+            continue;
+        }
+        // Code frames: Top, Subst, Backtick.
+        match b {
+            b'\'' => {
+                i = mr_skip_sq(cmd, i);
+            }
+            b'"' => {
+                frames.push(HdFrame::Dq);
+                i += 1;
+            }
+            b'\\' => {
+                // `\<newline>` is a line continuation, never the end of a command line.
+                i += 1;
+                if i < bytes.len() {
+                    i += hd_char_len(cmd, i);
+                }
+            }
+            b'`' => {
+                if matches!(top, HdFrame::Backtick) {
+                    frames.pop();
+                } else {
+                    frames.push(HdFrame::Backtick);
+                }
+                i += 1;
+            }
+            b'#' if is_comment_start(bytes, i) => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'$' if bytes[i..].starts_with(b"$((") => {
+                i = find_arith_close(cmd, i).unwrap_or(i + 3);
+            }
+            b'$' if bytes[i..].starts_with(b"${") => {
+                i = find_param_close(cmd, i, false).unwrap_or(i + 2);
+            }
+            b'$' if bytes[i..].starts_with(b"$(") => {
+                frames.push(HdFrame::Subst { parens: 0 });
+                i += 2;
+            }
+            b'(' => {
+                if let Some(HdFrame::Subst { parens }) = frames.last_mut() {
+                    *parens += 1;
+                }
+                i += 1;
+            }
+            b')' => {
+                match frames.last_mut() {
+                    Some(HdFrame::Subst { parens }) if *parens == 0 => {
+                        frames.pop();
+                    }
+                    Some(HdFrame::Subst { parens }) => *parens -= 1,
+                    _ => {}
+                }
+                i += 1;
+            }
+            b'<' if bytes[i..].starts_with(b"<<<") => {
+                let word_start = mr_skip_ws(cmd, i + 3);
+                let word_end = mr_word_end(cmd, word_start);
+                if word_end == word_start {
+                    return Err(
+                        "shell parse error: herestring `<<<` needs a word after it".to_string()
+                    );
+                }
+                let idx = table.push(RewriteEntry::Here(MultiRedirOp::Herestring {
+                    word: cmd[word_start..word_end].to_string(),
+                }));
+                out.push_str(&cmd[copied..i]);
+                out.push_str(HERE_MARKER);
+                out.push_str(&idx.to_string());
+                copied = word_end;
+                i = word_end;
+            }
+            b'<' if bytes[i..].starts_with(b"<<") => {
+                let hd = parse_heredoc_redirect(bytes, i);
+                if hd.delim.is_empty() {
+                    return Err(
+                        "shell parse error: heredoc `<<` needs a delimiter word".to_string()
+                    );
+                }
+                let idx = table.push(RewriteEntry::Here(MultiRedirOp::Heredoc {
+                    body: String::new(),
+                    expand: !hd.quoted,
+                }));
+                pending.push(PendingHeredoc {
+                    delim: hd.delim,
+                    strip_tabs: hd.strip_tabs,
+                    quoted: hd.quoted,
+                    table_idx: idx,
+                });
+                out.push_str(&cmd[copied..i]);
+                out.push_str(HERE_MARKER);
+                out.push_str(&idx.to_string());
+                copied = hd.end;
+                i = hd.end;
+            }
+            b'\n' if !pending.is_empty() => {
+                // Bodies follow the line holding their operators, in operator order.
+                out.push_str(&cmd[copied..=i]);
+                let mut pos = i + 1;
+                for p in pending.drain(..) {
+                    let Some((body, next)) = read_heredoc_body(cmd, pos, &p.delim, p.strip_tabs)
+                    else {
+                        return Err(format!(
+                            "shell parse error: heredoc delimited by `{}` has no terminator line",
+                            String::from_utf8_lossy(&p.delim)
+                        ));
+                    };
+                    table.replace(
+                        p.table_idx,
+                        RewriteEntry::Here(MultiRedirOp::Heredoc {
+                            body,
+                            expand: !p.quoted,
+                        }),
+                    );
+                    pos = next;
+                }
+                copied = pos;
+                i = pos;
+            }
+            _ => {
+                i += hd_char_len(cmd, i);
+            }
+        }
+    }
+    if let Some(p) = pending.first() {
+        return Err(format!(
+            "shell parse error: heredoc delimited by `{}` has no body (expected lines after the command)",
+            String::from_utf8_lossy(&p.delim)
+        ));
+    }
+    if copied == 0 && out.is_empty() {
+        return Ok(Cow::Borrowed(cmd));
+    }
+    out.push_str(&cmd[copied..]);
+    Ok(Cow::Owned(out))
+}
+
+/// One piece of an unquoted-delimiter heredoc body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum HeredocPiece {
+    /// Literal text, with `\$`, `` \` ``, `\\` and `\<newline>` already applied.
+    Literal(String),
+    /// One expansion to evaluate as if inside double quotes: `$NAME`, `$1`, `$?`,
+    /// `${...}`, `$(...)`, `$((...))`, or a backtick body rewritten as `$(...)`.
+    Expand(String),
+}
+
+/// Splits an unquoted heredoc body into literal text and expansions with bash
+/// heredoc rules: `\` only escapes `$`, `` ` ``, `\` and a newline; every other
+/// backslash (including `\"`) stays literal, and quotes are plain characters.
+pub(super) fn split_heredoc_body(body: &str) -> Vec<HeredocPiece> {
+    let bytes = body.as_bytes();
+    let mut pieces = Vec::new();
+    let mut lit = String::new();
+    let mut i = 0usize;
+    let flush = |lit: &mut String, pieces: &mut Vec<HeredocPiece>| {
+        if !lit.is_empty() {
+            pieces.push(HeredocPiece::Literal(std::mem::take(lit)));
+        }
+    };
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            match bytes.get(i + 1) {
+                Some(b'$' | b'`' | b'\\') => {
+                    lit.push(bytes[i + 1] as char);
+                    i += 2;
+                }
+                Some(b'\n') => i += 2,
+                Some(b'\r') if bytes.get(i + 2) == Some(&b'\n') => i += 3,
+                _ => {
+                    lit.push('\\');
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == b'$' {
+            let end = if bytes[i..].starts_with(b"$((") {
+                find_arith_close(body, i)
+            } else if bytes[i..].starts_with(b"${") {
+                find_param_close(body, i, true)
+            } else if bytes[i..].starts_with(b"$(") {
+                find_cmd_subst_close(body, i + 1)
+            } else {
+                match bytes.get(i + 1) {
+                    Some(c) if c.is_ascii_alphabetic() || *c == b'_' => {
+                        let mut e = i + 2;
+                        while e < bytes.len()
+                            && (bytes[e].is_ascii_alphanumeric() || bytes[e] == b'_')
+                        {
+                            e += 1;
+                        }
+                        Some(e)
+                    }
+                    Some(c)
+                        if c.is_ascii_digit()
+                            || matches!(c, b'?' | b'#' | b'$' | b'!' | b'@' | b'*' | b'-') =>
+                    {
+                        Some(i + 2)
+                    }
+                    _ => None,
+                }
+            };
+            match end {
+                Some(e) => {
+                    flush(&mut lit, &mut pieces);
+                    pieces.push(HeredocPiece::Expand(body[i..e].to_string()));
+                    i = e;
+                }
+                None => {
+                    lit.push('$');
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == b'`' {
+            let start = i + 1;
+            let mut j = start;
+            let mut esc = false;
+            let mut close = None;
+            while j < bytes.len() {
+                if bytes[j] == b'`' && !esc {
+                    close = Some(j);
+                    break;
+                }
+                esc = !esc && bytes[j] == b'\\';
+                j += 1;
+            }
+            if let Some(end) = close {
+                flush(&mut lit, &mut pieces);
+                let inner = unescape_backtick_body(&body[start..end], false);
+                pieces.push(HeredocPiece::Expand(format!("$({inner})")));
+                i = end + 1;
+                continue;
+            }
+            lit.push('`');
+            i += 1;
+            continue;
+        }
+        let len = hd_char_len(body, i);
+        lit.push_str(&body[i..i + len]);
+        i += len;
+    }
+    flush(&mut lit, &mut pieces);
+    pieces
+}
+
+/// `true` when `w` is exactly `$FILE_<id>` (optionally double-quoted) for a
+/// `FILE_<ID>` variable the caller injected (batch `$FILE_<dep>` spill paths).
+/// Suffixes, prefixes, globs, and other variables never match.
+fn is_declared_file_dep_word(w: &parser::Word, extra_env_upper: &HashSet<String>) -> bool {
+    let name = match w.parts().as_slice() {
+        [WordPart::Variable(name)] => name,
+        [WordPart::Quoted(inner)] => match inner.as_slice() {
+            [WordPart::Variable(name)] => name,
+            _ => return false,
+        },
+        _ => return false,
+    };
+    let upper = name.to_ascii_uppercase();
+    upper.len() > "FILE_".len() && upper.starts_with("FILE_") && extra_env_upper.contains(&upper)
+}
+
 pub(super) fn preprocess_multiple_redirects(
     cmd: &str,
     table: &RewriteTable,
@@ -2137,6 +2662,16 @@ fn mr_transform_list(input: &str, table: &RewriteTable) -> Result<String, String
                 seg.push('(');
                 i += 1;
             }
+            continue;
+        }
+        if input[i..].starts_with(HERE_MARKER) {
+            // Extracted heredoc/herestring: one redirect token of this segment.
+            let mut e = i + HERE_MARKER.len();
+            while e < bytes.len() && bytes[e].is_ascii_digit() {
+                e += 1;
+            }
+            seg.push_str(&input[i..e]);
+            i = e;
             continue;
         }
         if b == b'<' && bytes.get(i + 1) == Some(&b'<') {
@@ -2667,7 +3202,7 @@ fn msys_drive_exists(letter: u8) -> bool {
 }
 
 /// Returns the index of the backtick closing the one at `open`, skipping `\X` escape pairs.
-fn find_backtick_close(bytes: &[u8], open: usize) -> Option<usize> {
+pub(super) fn find_backtick_close(bytes: &[u8], open: usize) -> Option<usize> {
     let mut j = open + 1;
     while j < bytes.len() {
         match bytes[j] {
@@ -2839,6 +3374,11 @@ enum ArithTok {
     LogOr,
     Question,
     Colon,
+    Comma,
+    Incr,
+    Decr,
+    /// `=` (`None`) or a compound assignment such as `+=`.
+    Assign(Option<&'static str>),
 }
 
 fn parse_unsigned_int_literal(s: &str) -> Result<u64, String> {
@@ -2861,30 +3401,23 @@ fn parse_unsigned_int_literal(s: &str) -> Result<u64, String> {
     }
 }
 
-fn parse_int_literal(s: &str) -> Result<i64, String> {
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        return Ok(0);
+/// `16#ff`. Above base 36 the capital letters, `@` and `_` are digits of their own.
+fn digits_in_base(base: &str, digits: &str) -> Option<u64> {
+    let base = base.parse::<u64>().ok().filter(|b| (2..=64).contains(b))?;
+    let mut value = 0u64;
+    for b in digits.bytes() {
+        let digit = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'z' => b - b'a' + 10,
+            b'A'..=b'Z' if base <= 36 => b - b'A' + 10,
+            b'A'..=b'Z' => b - b'A' + 36,
+            b'@' => 62,
+            _ => 63,
+        };
+        let digit = Some(u64::from(digit)).filter(|d| *d < base)?;
+        value = value.checked_mul(base)?.checked_add(digit)?;
     }
-    let (neg, rest) = if let Some(r) = trimmed.strip_prefix('-') {
-        (true, r.trim_start())
-    } else if let Some(r) = trimmed.strip_prefix('+') {
-        (false, r.trim_start())
-    } else {
-        (false, trimmed)
-    };
-    let mag = parse_unsigned_int_literal(rest)?;
-    if neg {
-        if mag == (i64::MAX as u64) + 1 {
-            Ok(i64::MIN)
-        } else if mag <= i64::MAX as u64 {
-            Ok(-(mag as i64))
-        } else {
-            Err(format!("integer overflow `{s}`"))
-        }
-    } else {
-        i64::try_from(mag).map_err(|_| format!("integer overflow `{s}`"))
-    }
+    (!digits.is_empty()).then_some(value)
 }
 
 fn tokenize_arith(expr: &str, allow_subst_placeholders: bool) -> Result<Vec<ArithTok>, String> {
@@ -2954,6 +3487,20 @@ fn tokenize_arith(expr: &str, allow_subst_placeholders: bool) -> Result<Vec<Arit
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
+            if bytes.get(i) == Some(&b'#') {
+                // `16#ff`: digits in the given base.
+                let digits = i + 1;
+                i = digits;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'@'))
+                {
+                    i += 1;
+                }
+                let mag = digits_in_base(&expr[start..digits - 1], &expr[digits..i])
+                    .ok_or_else(|| format!("invalid integer literal `{}`", &expr[start..i]))?;
+                toks.push(ArithTok::Num(mag));
+                continue;
+            }
             let mag = parse_unsigned_int_literal(&expr[start..i])?;
             toks.push(ArithTok::Num(mag));
             continue;
@@ -2963,10 +3510,40 @@ fn tokenize_arith(expr: &str, allow_subst_placeholders: bool) -> Result<Vec<Arit
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
+            if bytes.get(i) == Some(&b'[') {
+                i = super::plan::subscript_end(expr, i + 1)
+                    .ok_or_else(|| "missing `]` in arithmetic expression".to_string())?;
+            }
             toks.push(ArithTok::Ident(expr[start..i].to_string()));
             continue;
         }
+        let assign_op = ["<<=", ">>=", "+=", "-=", "*=", "/=", "%=", "&=", "^=", "|="]
+            .into_iter()
+            .find(|op| expr[i..].starts_with(op));
+        if let Some(op) = assign_op {
+            toks.push(ArithTok::Assign(Some(&op[..op.len() - 1])));
+            i += op.len();
+            continue;
+        }
         let two = bytes.get(i..i + 2);
+        // `++`/`--` are only increments next to a name; `1--1` and `- -x` stay arithmetic.
+        if matches!(two, Some(b"++" | b"--")) {
+            let next_is_name = expr[i + 2..]
+                .trim_start()
+                .starts_with(|c: char| c.is_ascii_alphabetic() || c == '_');
+            let after_name = matches!(toks.last(), Some(ArithTok::Ident(_)));
+            let after_operand =
+                matches!(toks.last(), Some(ArithTok::Num(_) | ArithTok::RParen)) || after_name;
+            if (after_name && !next_is_name) || (next_is_name && !after_operand) {
+                toks.push(if b == b'+' {
+                    ArithTok::Incr
+                } else {
+                    ArithTok::Decr
+                });
+                i += 2;
+                continue;
+            }
+        }
         match two {
             Some(b"**") => { toks.push(ArithTok::Power); i += 2; continue; }
             Some(b"<<") => { toks.push(ArithTok::Shl); i += 2; continue; }
@@ -2996,6 +3573,8 @@ fn tokenize_arith(expr: &str, allow_subst_placeholders: bool) -> Result<Vec<Arit
             b'|' => ArithTok::BitOr,
             b'?' => ArithTok::Question,
             b':' => ArithTok::Colon,
+            b',' => ArithTok::Comma,
+            b'=' => ArithTok::Assign(None),
             _ => {
                 let ch = expr[i..].chars().next().unwrap();
                 return Err(format!("unexpected character `{ch}` in arithmetic expression"));
@@ -3007,15 +3586,69 @@ fn tokenize_arith(expr: &str, allow_subst_placeholders: bool) -> Result<Vec<Arit
     Ok(toks)
 }
 
+/// The variables that an arithmetic expression reads and writes.
+pub(super) trait ArithScope {
+    /// Evaluates the text between the brackets of `name[...]`.
+    fn key(&mut self, name: &str, subscript: &str) -> Result<String, String>;
+    /// The text of a variable or element; `None` counts as 0.
+    fn read(&mut self, name: &str, key: Option<&str>) -> Result<Option<String>, String>;
+    fn store(&mut self, name: &str, key: Option<&str>, val: i64) -> Result<(), String>;
+}
+
+/// Plain variables that can only be read.
+struct ReadOnlyScope<'a>(&'a dyn Fn(&str) -> Option<String>);
+
+impl ArithScope for ReadOnlyScope<'_> {
+    fn key(&mut self, name: &str, _: &str) -> Result<String, String> {
+        Err(format!("unexpected subscript after `{name}` in arithmetic expression"))
+    }
+
+    fn read(&mut self, name: &str, _: Option<&str>) -> Result<Option<String>, String> {
+        Ok((self.0)(name))
+    }
+
+    fn store(&mut self, _: &str, _: Option<&str>, _: i64) -> Result<(), String> {
+        Err("assignment is not supported in this arithmetic expression".to_string())
+    }
+}
+
+/// A variable, or an array element with its evaluated subscript.
+type ArithPlace = (String, Option<String>);
+
 struct ArithParser<'a> {
     toks: &'a [ArithTok],
     pos: usize,
     depth: usize,
     syntax_only: bool,
-    lookup_var: &'a dyn Fn(&str) -> Option<String>,
+    scope: &'a mut dyn ArithScope,
 }
 
-impl<'a> ArithParser<'a> {
+impl ArithParser<'_> {
+    fn eval(
+        expr: &str,
+        placeholders: bool,
+        syntax_only: bool,
+        depth: usize,
+        scope: &mut dyn ArithScope,
+    ) -> Result<i64, String> {
+        let toks = tokenize_arith(expr, placeholders)?;
+        if toks.is_empty() {
+            return Err("empty arithmetic expression".to_string());
+        }
+        let mut parser = ArithParser {
+            toks: &toks,
+            pos: 0,
+            depth,
+            syntax_only,
+            scope,
+        };
+        let val = parser.parse_expr()?;
+        if parser.pos != toks.len() {
+            return Err("unexpected trailing tokens in arithmetic expression".to_string());
+        }
+        Ok(val)
+    }
+
     fn peek(&self) -> Option<&ArithTok> {
         self.toks.get(self.pos)
     }
@@ -3042,7 +3675,72 @@ impl<'a> ArithParser<'a> {
     }
 
     fn parse_expr(&mut self) -> Result<i64, String> {
-        self.parse_ternary()
+        let mut val = self.parse_assign()?;
+        while matches!(self.peek(), Some(ArithTok::Comma)) {
+            self.next();
+            val = self.parse_assign()?;
+        }
+        Ok(val)
+    }
+
+    fn place(&mut self, name: &str) -> Result<ArithPlace, String> {
+        let Some((name, subscript)) = name.split_once('[') else {
+            return Ok((name.to_string(), None));
+        };
+        if self.syntax_only {
+            return Ok((name.to_string(), None));
+        }
+        let key = self.scope.key(name, &subscript[..subscript.len() - 1])?;
+        Ok((name.to_string(), Some(key)))
+    }
+
+    /// The text of a variable is an expression of its own: `x=y+1; y=3; $((x * 2))` is 8.
+    fn read_var(&mut self, (name, key): &ArithPlace) -> Result<i64, String> {
+        if self.syntax_only {
+            return Ok(1);
+        }
+        let text = self.scope.read(name, key.as_deref())?.unwrap_or_default();
+        if text.trim().is_empty() {
+            return Ok(0);
+        }
+        if text.contains(['$', '`']) {
+            return Err(format!("invalid integer literal `{text}`"));
+        }
+        self.enter()?;
+        let val = Self::eval(&text, false, false, self.depth, self.scope)?;
+        self.leave();
+        Ok(val)
+    }
+
+    fn store_var(&mut self, (name, key): &ArithPlace, val: i64) -> Result<(), String> {
+        match self.syntax_only {
+            true => Ok(()),
+            false => self.scope.store(name, key.as_deref(), val),
+        }
+    }
+
+    fn parse_assign(&mut self) -> Result<i64, String> {
+        let (Some(ArithTok::Ident(name)), Some(ArithTok::Assign(op))) =
+            (self.toks.get(self.pos), self.toks.get(self.pos + 1))
+        else {
+            return self.parse_ternary();
+        };
+        let op = *op;
+        let place = self.place(name)?;
+        self.pos += 2;
+        let cur = match op {
+            Some(_) => self.read_var(&place)?,
+            None => 0,
+        };
+        self.enter()?;
+        let rhs = self.parse_assign()?;
+        self.leave();
+        let val = match op {
+            None => rhs,
+            Some(op) => apply_arith_op(op, cur, rhs, self.syntax_only)?,
+        };
+        self.store_var(&place, val)?;
+        Ok(val)
     }
 
     /// Parses one operand with evaluation suppressed (`syntax_only`) when `skip` is set, so
@@ -3279,6 +3977,17 @@ impl<'a> ArithParser<'a> {
                 self.next();
                 Ok(!self.parse_unary()?)
             }
+            Some(tok @ (ArithTok::Incr | ArithTok::Decr)) => {
+                self.next();
+                let Some(ArithTok::Ident(name)) = self.next().cloned() else {
+                    return Err("expected a variable after `++` or `--`".to_string());
+                };
+                let step = if tok == ArithTok::Incr { 1 } else { -1 };
+                let place = self.place(&name)?;
+                let val = self.read_var(&place)?.wrapping_add(step);
+                self.store_var(&place, val)?;
+                Ok(val)
+            }
             _ => self.parse_primary(),
         };
         self.leave();
@@ -3298,14 +4007,16 @@ impl<'a> ArithParser<'a> {
                 }
             }
             Some(ArithTok::Ident(name)) => {
-                if self.syntax_only {
-                    Ok(1)
-                } else {
-                    match (self.lookup_var)(&name) {
-                        Some(raw) => parse_int_literal(&raw),
-                        None => Ok(0),
-                    }
-                }
+                let place = self.place(&name)?;
+                let val = self.read_var(&place)?;
+                let step = match self.peek() {
+                    Some(ArithTok::Incr) => 1,
+                    Some(ArithTok::Decr) => -1,
+                    _ => return Ok(val),
+                };
+                self.next();
+                self.store_var(&place, val.wrapping_add(step))?;
+                Ok(val)
             }
             Some(ArithTok::LParen) => {
                 let val = self.parse_expr()?;
@@ -3320,64 +4031,46 @@ impl<'a> ArithParser<'a> {
     }
 }
 
+fn apply_arith_op(op: &str, lhs: i64, rhs: i64, syntax_only: bool) -> Result<i64, String> {
+    if syntax_only {
+        return Ok(1);
+    }
+    let overflow = || format!("integer overflow in `{op}=`");
+    match op {
+        "+" => lhs.checked_add(rhs).ok_or_else(overflow),
+        "-" => lhs.checked_sub(rhs).ok_or_else(overflow),
+        "*" => lhs.checked_mul(rhs).ok_or_else(overflow),
+        "/" | "%" if rhs == 0 => Err("division by zero".to_string()),
+        "/" => lhs.checked_div(rhs).ok_or_else(overflow),
+        "%" => Ok(lhs.wrapping_rem(rhs)),
+        "<<" => Ok(lhs.wrapping_shl(rhs as u32)),
+        ">>" => Ok(lhs.wrapping_shr(rhs as u32)),
+        "&" => Ok(lhs & rhs),
+        "^" => Ok(lhs ^ rhs),
+        _ => Ok(lhs | rhs),
+    }
+}
+
+/// Evaluates an expression that may also assign (`i++`, `a[i] = 5`, `n += 2`).
+pub(super) fn eval_arith_in(expr: &str, scope: &mut dyn ArithScope) -> Result<i64, String> {
+    ArithParser::eval(expr, false, false, 0, scope)
+}
+
 pub(super) fn eval_arith_expr(
     expr: &str,
     lookup_var: &dyn Fn(&str) -> Option<String>,
 ) -> Result<i64, String> {
-    let trimmed = expr.trim();
-    if trimmed.is_empty() {
-        return Err("empty arithmetic expression".to_string());
-    }
-    let toks = tokenize_arith(trimmed, false)?;
-    let mut parser = ArithParser {
-        toks: &toks,
-        pos: 0,
-        depth: 0,
-        syntax_only: false,
-        lookup_var,
-    };
-    let val = parser.parse_expr()?;
-    if parser.pos != toks.len() {
-        return Err("unexpected trailing tokens in arithmetic expression".to_string());
-    }
-    Ok(val)
+    eval_arith_in(expr, &mut ReadOnlyScope(lookup_var))
 }
 
-fn validate_arith_syntax(expr: &str) -> Result<bool, String> {
-    let trimmed = expr.trim();
-    if trimmed.is_empty() {
-        return Err("empty arithmetic expression".to_string());
-    }
-    let toks = tokenize_arith(trimmed, true)?;
-    let has_dynamic = toks
+pub(super) fn validate_arith_syntax(expr: &str) -> Result<bool, String> {
+    let is_dynamic = tokenize_arith(expr, true)?
         .iter()
         .any(|t| matches!(t, ArithTok::Ident(_) | ArithTok::SubstPlaceholder));
-    if !has_dynamic {
-        let mut parser = ArithParser {
-            toks: &toks,
-            pos: 0,
-            depth: 0,
-            syntax_only: false,
-            lookup_var: &|_| None,
-        };
-        let _ = parser.parse_expr()?;
-        if parser.pos != toks.len() {
-            return Err("unexpected trailing tokens in arithmetic expression".to_string());
-        }
-        return Ok(false);
-    }
-    let mut parser = ArithParser {
-        toks: &toks,
-        pos: 0,
-        depth: 0,
-        syntax_only: true,
-        lookup_var: &|_| None,
-    };
-    let _ = parser.parse_expr()?;
-    if parser.pos != toks.len() {
-        return Err("unexpected trailing tokens in arithmetic expression".to_string());
-    }
-    Ok(true)
+    ArithParser::eval(expr, true, true, 0, &mut ReadOnlyScope(&|_| None))?;
+    // `1/0` is an error only where it runs, not for the whole script.
+    let fails = || ArithParser::eval(expr, true, false, 0, &mut ReadOnlyScope(&|_| None)).is_err();
+    Ok(is_dynamic || fails())
 }
 
 /// Validates and expands/rewrites POSIX `$(( ... ))` arithmetic expressions before `deno_task_shell::parser::parse`.
@@ -4077,16 +4770,11 @@ pub(super) struct AstWalkInfo {
     pub extra_env_upper: HashSet<String>,
     pub output_redirects: Vec<PathBuf>,
     pub has_dynamic_output_redirect: bool,
-    /// Prepared pieces of `for`/`while`/`until`/`if` constructs, keyed by their source text.
-    pub ctl_bodies: super::control::Bodies,
-    pub ctl_depth: usize,
-    /// Nesting inside `( )`, `$( )` and pipeline stages since the innermost loop construct.
-    pub sub_depth: usize,
 }
 
 fn record_output_redirect_word(w: &parser::Word, info: &mut AstWalkInfo) {
     if let Some(raw) = literal_argv_word(w) {
-        if raw.is_empty() || is_null_device(&raw) {
+        if raw.is_empty() || is_null_device(&raw) || is_std_stream_device(&raw) {
             return;
         }
         let p = normalize_windows_path(&raw);
@@ -4121,8 +4809,11 @@ fn record_output_redirect(redirect: &Option<parser::Redirect>, info: &mut AstWal
 /// dot/space segments (`out.` aliases `out`), NTFS alternate data streams (`f.txt:ads`), and
 /// reserved DOS device names (`CON`, `COM1`, ...). The null device stays allowed.
 pub(super) fn check_output_redirect_target_safe(raw: &str) -> Result<(), String> {
-    if raw.is_empty() || is_null_device(raw) {
+    if raw.is_empty() || is_null_device(raw) || is_std_stream_device(raw) {
         return Ok(());
+    }
+    if let Some(Err(e)) = resolve_spill_operand(raw, PathAccess::Write) {
+        return Err(e);
     }
     if let Some(bad) = raw_win32_trailing_dot_or_space_segment(raw) {
         return Err(format!(
@@ -4146,6 +4837,8 @@ fn check_redirect_within_root(
     redirect: &Option<parser::Redirect>,
     sim_cwd: Option<&Path>,
     root: Option<&Path>,
+    extra_env_upper: &HashSet<String>,
+    file_dep_ok: bool,
 ) -> Result<(), String> {
     let Some(redir) = redirect.as_ref() else {
         return Ok(());
@@ -4156,20 +4849,46 @@ fn check_redirect_within_root(
     let Some(r) = root else {
         return Ok(());
     };
+    let is_input = matches!(redir.op, parser::RedirectOp::Input(_));
     match &redir.io_file {
         IoFile::Fd(_) => Ok(()),
-        IoFile::Word(w) => check_redirect_word_within_root(w, sim_cwd, Some(r)),
+        IoFile::Word(w) => {
+            if is_input {
+                if let Some(raw) = literal_word_text(w) {
+                    // Any other `@N` is an ordinary file name: checked below, read at open time.
+                    if let Some(Ok(_)) = resolve_spill_operand(&raw, PathAccess::Read) {
+                        return Ok(());
+                    }
+                }
+            }
+            check_redirect_word_within_root(
+                w,
+                sim_cwd,
+                Some(r),
+                is_input && file_dep_ok,
+                extra_env_upper,
+            )
+        }
     }
 }
 
+/// `--root` fence for one redirect word. Direction-aware: an INPUT redirect whose
+/// word is exactly `$FILE_<declared dep>` passes here and is re-checked at open
+/// time against `ExecCtx::allowed_read_files`; every other dynamic word, glob, or
+/// output target follows the literal-path rules below.
 fn check_redirect_word_within_root(
     w: &parser::Word,
     sim_cwd: Option<&Path>,
     root: Option<&Path>,
+    is_input: bool,
+    extra_env_upper: &HashSet<String>,
 ) -> Result<(), String> {
     let Some(r) = root else {
         return Ok(());
     };
+    if is_input && is_declared_file_dep_word(w, extra_env_upper) {
+        return Ok(());
+    }
     let Some(raw) = literal_word_text(w) else {
         return Err(
             "[blocked by --root: dynamic shell redirection is not allowed under --root]"
@@ -4188,7 +4907,7 @@ fn check_redirect_word_within_root(
                 .to_string(),
         );
     }
-    if is_null_device(&raw) {
+    if is_null_device(&raw) || (!is_input && is_std_stream_device(&raw)) {
         return Ok(());
     }
     let p = normalize_windows_path(&raw);
@@ -4424,7 +5143,7 @@ pub(super) fn collect_ast_commands(
     collect_ast_commands_inner(list, cwd, root, table, info, false)
 }
 
-pub(super) fn collect_ast_commands_inner(
+fn collect_ast_commands_inner(
     list: &SequentialList,
     cwd: &Path,
     root: Option<&Path>,
@@ -4509,7 +5228,13 @@ fn collect_pipeline_inner(
 ) -> Result<(), String> {
     match inner {
         PipelineInner::Command(c) => {
-            check_redirect_within_root(&c.redirect, info.sim_cwd.as_deref(), root)?;
+            check_redirect_within_root(
+                &c.redirect,
+                info.sim_cwd.as_deref(),
+                root,
+                &info.extra_env_upper,
+                matches!(c.inner, CommandInner::Simple(_)),
+            )?;
             record_output_redirect(&c.redirect, info);
             if let CommandInner::Simple(s) = &c.inner {
                 let first_lower = s
@@ -4525,7 +5250,13 @@ fn collect_pipeline_inner(
         }
         PipelineInner::PipeSequence(ps) => {
             let saved_cwd = info.sim_cwd.clone();
-            check_redirect_within_root(&ps.current.redirect, saved_cwd.as_deref(), root)?;
+            check_redirect_within_root(
+                &ps.current.redirect,
+                saved_cwd.as_deref(),
+                root,
+                &info.extra_env_upper,
+                matches!(ps.current.inner, CommandInner::Simple(_)),
+            )?;
             record_output_redirect(&ps.current.redirect, info);
             if let CommandInner::Simple(s) = &ps.current.inner {
                 let first_lower = s
@@ -4544,11 +5275,9 @@ fn collect_pipeline_inner(
                     info.fetch_pipes.push((arg_key, true, head_limit));
                 }
             }
-            info.sub_depth += 1;
             collect_command(&ps.current.inner, cwd, root, table, info)?;
             info.sim_cwd = saved_cwd.clone();
             collect_pipeline_inner(&ps.next, cwd, root, table, info)?;
-            info.sub_depth -= 1;
             info.sim_cwd = saved_cwd;
         }
     }
@@ -4658,11 +5387,25 @@ fn collect_multiredir_inner(
         return Ok(());
     };
     for spec in &specs {
+        if matches!(
+            spec.op,
+            MultiRedirOp::Herestring { .. } | MultiRedirOp::Heredoc { expand: true, .. }
+        ) {
+            // Expansions inside the payload are parsed and root-fenced at run time
+            // (`eval_param_sub_snippet`); register every built-in they may name.
+            info.has_dynamic_command = true;
+        }
         if let Some(ref w) = spec.target {
             if matches!(spec.op, MultiRedirOp::Output { .. }) {
                 check_output_redirect_word_safe(w)?;
             }
-            check_redirect_word_within_root(w, info.sim_cwd.as_deref(), root)?;
+            check_redirect_word_within_root(
+                w,
+                info.sim_cwd.as_deref(),
+                root,
+                matches!(spec.op, MultiRedirOp::Input),
+                &info.extra_env_upper,
+            )?;
             collect_word_subcommands(w, cwd, root, table, info)?;
             if matches!(spec.op, MultiRedirOp::Output { .. }) {
                 record_output_redirect_word(w, info);
@@ -4691,12 +5434,6 @@ fn collect_multiredir_inner(
         }
         if root.is_some() && lower == "export" {
             check_export_pwd_under_root(info, inner)?;
-        } else if super::rewrite_ctl::is_control_name(&lower) {
-            super::control::collect_control(&lower, inner, cwd, root, table, info)?;
-        } else if lower == "read" {
-            super::control::collect_read(inner, info)?;
-        } else if matches!(lower.as_str(), "break" | "continue") {
-            super::control::check_loop_ctl_context(&lower, info)?;
         } else if lower == "cd" {
             let dispatch_plausible = specs.iter().all(|s| match (&s.op, &s.target) {
                 (MultiRedirOp::Input, Some(w)) => literal_word_text(w)
@@ -4775,12 +5512,6 @@ fn collect_command(
                             check_export_pwd_under_root(info, &simple.args)?;
                         } else if lower == "cd" {
                             simulate_cd_arg(info, root, &simple.args);
-                        } else if super::rewrite_ctl::is_control_name(&lower) {
-                            super::control::collect_control(&lower, &simple.args, cwd, root, table, info)?;
-                        } else if matches!(lower.as_str(), "break" | "continue") {
-                            super::control::check_loop_ctl_context(&lower, info)?;
-                        } else if lower == "read" {
-                            super::control::collect_read(&simple.args, info)?;
                         }
                     } else if name == PARAM_EXEC_INTERNAL {
                         info.has_dynamic_command = true;
@@ -4797,9 +5528,7 @@ fn collect_command(
         }
         CommandInner::Subshell(sub) => {
             let saved_cwd = info.sim_cwd.clone();
-            info.sub_depth += 1;
             collect_ast_commands_inner(sub, cwd, root, table, info, false)?;
-            info.sub_depth -= 1;
             info.sim_cwd = saved_cwd;
         }
     }
@@ -4818,9 +5547,7 @@ fn collect_word_parts_subcommands(
             WordPart::Command(sub) => {
                 let saved_cwd = info.sim_cwd.clone();
                 info.subst_depth += 1;
-                info.sub_depth += 1;
                 let res = collect_ast_commands_inner(sub, cwd, root, table, info, false);
-                info.sub_depth -= 1;
                 info.subst_depth -= 1;
                 info.sim_cwd = saved_cwd;
                 res?;
@@ -4923,6 +5650,9 @@ pub(super) enum RewriteEntry {
         redirect: Option<parser::Redirect>,
     },
     MultiRedir(Vec<MultiRedirSpec>),
+    /// Heredoc/herestring payload lifted by `extract_heredocs`, referenced by a
+    /// `<<__fastsh_here_N` marker until the multi-redirect pass consumes it.
+    Here(MultiRedirOp),
 }
 
 #[derive(Clone, Default)]
@@ -4944,6 +5674,12 @@ impl RewriteTable {
         let idx = guard.len();
         guard.push(entry);
         idx
+    }
+
+    fn replace(&self, idx: usize, entry: RewriteEntry) {
+        if let Some(slot) = self.entries.lock().get_mut(idx) {
+            *slot = entry;
+        }
     }
 }
 
@@ -5058,6 +5794,11 @@ fn word_needs_assign_eval(w: &parser::Word) -> bool {
 fn redirect_needs_bash_eval(redir: &parser::Redirect) -> bool {
     if let IoFile::Word(w) = &redir.io_file {
         if word_needs_bash_eval(w) || word_needs_assign_eval(w) {
+            return true;
+        }
+        // Dynamic input targets (`< $FILE_dep`) open through `open_input_redirect_async`,
+        // which re-checks the evaluated path against `--root` / allowed read files.
+        if matches!(redir.op, parser::RedirectOp::Input(_)) && literal_word_text(w).is_none() {
             return true;
         }
         if matches!(redir.op, parser::RedirectOp::Output(_)) {
@@ -5312,6 +6053,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn folder_lists_reach_programs_in_the_windows_form() {
+        let native = |value| to_native_env_value("Path", value).into_owned();
+        assert_eq!(native(r"/c/a:bin:C:\x;C:/y z"), r"C:/a;bin;C:\x;C:/y z");
+        for same in [r"C:\x;C:\y", "C:bin;C:/libs", "C:bin", ""] {
+            assert_eq!(native(same), same);
+        }
+        assert_eq!(to_native_env_value("OTHER", "/c/a:/c/b"), "/c/a:/c/b");
+    }
+
+    #[test]
     fn preprocess_command_cow_borrows_when_no_rewrite_trigger() {
         for cmd in [
             "echo hi | wc -l",
@@ -5375,6 +6126,123 @@ mod tests {
         assert!(!contains_heredoc_redirect("echo 'a << b'"));
         assert!(!contains_heredoc_redirect("echo a # x <<EOF"));
         assert!(!contains_heredoc_redirect("echo plain"));
+    }
+
+    fn here_op(table: &RewriteTable, out: &str, nth: usize) -> MultiRedirOp {
+        let pos = out
+            .match_indices(HERE_MARKER)
+            .nth(nth)
+            .unwrap_or_else(|| panic!("marker #{nth} missing in {out:?}"))
+            .0;
+        let digits: String = out[pos + HERE_MARKER.len()..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        match table.get(digits.parse().unwrap()) {
+            Some(RewriteEntry::Here(op)) => op,
+            _ => panic!("no Here entry for {out:?}"),
+        }
+    }
+
+    fn heredoc(op: MultiRedirOp) -> (String, bool) {
+        match op {
+            MultiRedirOp::Heredoc { body, expand } => (body, expand),
+            other => panic!("expected heredoc, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn extract_heredocs_lifts_bodies_in_order_and_keeps_command_text() {
+        let table = RewriteTable::default();
+        let out = extract_heredocs(
+            "cat <<'A' | tr a b; cat <<-B\nx $y\nA\n\tq\n\tB\necho done",
+            &table,
+        )
+        .unwrap();
+        assert!(!out.contains("x $y") && !out.contains("\tq"), "{out}");
+        assert!(
+            out.contains("| tr a b; cat ") && out.ends_with("echo done"),
+            "{out}"
+        );
+        assert_eq!(
+            heredoc(here_op(&table, &out, 0)),
+            ("x $y\n".to_string(), false)
+        );
+        assert_eq!(heredoc(here_op(&table, &out, 1)), ("q\n".to_string(), true));
+
+        let table = RewriteTable::default();
+        let out = extract_heredocs("cat <<EOF\r\nline\r\nEOF\r\n", &table).unwrap();
+        let (body, expand) = heredoc(here_op(&table, &out, 0));
+        assert!(expand);
+        assert_eq!(body.trim_end_matches(['\r', '\n']), "line", "{body:?}");
+
+        let table = RewriteTable::default();
+        let out = extract_heredocs("cat <<< \"a b\"", &table).unwrap();
+        match here_op(&table, &out, 0) {
+            MultiRedirOp::Herestring { word } => assert_eq!(word, "\"a b\""),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn extract_heredocs_ignores_non_redirect_shift_operators() {
+        let table = RewriteTable::default();
+        for cmd in [
+            "echo $((1 << 2))",
+            "echo 'a <<EOF'",
+            "echo \"a <<EOF\"",
+            "echo a # <<EOF",
+            "echo ${X:-<<}",
+            "echo plain",
+        ] {
+            let out = extract_heredocs(cmd, &table).unwrap();
+            assert_eq!(out, cmd, "{cmd}");
+            assert!(matches!(out, Cow::Borrowed(_)), "{cmd}");
+        }
+        assert!(table.is_empty());
+    }
+
+    #[test]
+    fn extract_heredocs_reports_malformed_input() {
+        for cmd in [
+            "cat <<EOF\nno terminator",
+            "cat <<EOF",
+            "cat <<",
+            "cat <<<",
+            "echo <<__fastsh_here_0",
+        ] {
+            let table = RewriteTable::default();
+            assert!(extract_heredocs(cmd, &table).is_err(), "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn split_heredoc_body_applies_dq_escapes_and_isolates_expansions() {
+        use HeredocPiece::{Expand, Literal};
+        assert_eq!(
+            split_heredoc_body(
+                "a \\$x \\\\ \\\" $HOME ${y:-z} $(echo q) `echo r` $((1+2)) $?\\\nend"
+            ),
+            vec![
+                Literal("a $x \\ \\\" ".to_string()),
+                Expand("$HOME".to_string()),
+                Literal(" ".to_string()),
+                Expand("${y:-z}".to_string()),
+                Literal(" ".to_string()),
+                Expand("$(echo q)".to_string()),
+                Literal(" ".to_string()),
+                Expand("$(echo r)".to_string()),
+                Literal(" ".to_string()),
+                Expand("$((1+2))".to_string()),
+                Literal(" ".to_string()),
+                Expand("$?".to_string()),
+                Literal("end".to_string()),
+            ]
+        );
+        assert_eq!(
+            split_heredoc_body("cost: $ 5"),
+            vec![Literal("cost: $ 5".to_string())]
+        );
     }
 
     #[test]
